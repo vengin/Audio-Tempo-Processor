@@ -157,7 +157,7 @@ def make_app(tmp_path, monkeypatch, fake_bin):
   """Factory: make_app(config=None|dict|False) -> env namespace.
 
   config=None  -> write a sensible default test config (fake ffmpeg, tmp src/dst, 2 threads)
-  config=dict  -> default test config updated with these values
+  config=dict  -> default test config updated with these values (a value of None removes the key)
   config=False -> do not write any config file (first-run scenario)
   """
   cfg_path = tmp_path / "tempo_config.ini"
@@ -190,6 +190,7 @@ def make_app(tmp_path, monkeypatch, fake_bin):
         process_current_folder_only="false", preserve_timestamps="True",
       )
       values.update(config or {})
+      values = {k: v for k, v in values.items() if v is not None}
       write_config(cfg_path, **values)
     root = tk.Tk()
     root.withdraw()

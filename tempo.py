@@ -25,6 +25,7 @@ DFLT_N_THREADS_MAX = 16
 DFLT_CONFIG_FILE = os.path.join(SCRIPT_DIR, "tempo_config.ini")
 DFLT_LOG_FILE = os.path.join(SCRIPT_DIR, "tempo.log")
 AUD_EXT = ('.mp3', '.m4a', '.m4b', '.wav', '.ogg', '.flac', '.ac3')
+OVERWRITE_OPTIONS = ("Skip existing files", "Overwrite existing files", "Rename existing files")
 DFLT_OVERWRITE_OPTION = "Skip existing files"  # Skip by default
 DFLT_USE_COMPRESSION_OPTION = False  # No compression by default
 DFLT_PROCESS_CURRENT_FOLDER_ONLY = False # Process subfolders by default
@@ -120,12 +121,12 @@ class AudioProcessor:
     self.process_current_folder_var = tk.BooleanVar(value=DFLT_PROCESS_CURRENT_FOLDER_ONLY)
     self.preserve_timestamps = tk.BooleanVar(value=DFLT_PRESERVE_TIMESTAMPS)
 
-    # Initialize GUI variables as empty
-    self.ffmpeg_path = tk.StringVar()
-    self.tempo = tk.DoubleVar()
-    self.src_dir = tk.StringVar()
-    self.dst_dir = tk.StringVar()
-    self.n_threads = tk.IntVar()
+    # Initialize GUI variables with defaults (load_config() overrides them with config values)
+    self.ffmpeg_path = tk.StringVar(value=DFLT_FFMPEG_PATH)
+    self.tempo = tk.DoubleVar(value=DFLT_TEMPO)
+    self.src_dir = tk.StringVar(value=DFLT_SRC_DIR)
+    self.dst_dir = tk.StringVar(value=DFLT_DST_DIR)
+    self.n_threads = tk.IntVar(value=DFLT_N_THREADS)
 
     # Load application configuration
     self.config = configparser.ConfigParser()
@@ -192,35 +193,39 @@ class AudioProcessor:
 
   #############################################################################
   def load_config(self):
-    """Loads config from tempo_config.ini or uses defaults if not found."""
+    """Loads config from tempo_config.ini. Missing or invalid keys keep their defaults."""
     if not self.config.read(DFLT_CONFIG_FILE):
       logging.warning("Config file not found. Using defaults.")
-      self.config['DEFAULT'] = {
-        'ffmpeg_path': DFLT_FFMPEG_PATH,
-        'tempo': str(DFLT_TEMPO),
-        'src_dir': DFLT_SRC_DIR,
-        'dst_dir': DFLT_DST_DIR,
-        'n_threads': str(DFLT_N_THREADS),
-        'overwrite_option': DFLT_OVERWRITE_OPTION,  # Skip by default
-        'use_compression': str(DFLT_USE_COMPRESSION_OPTION),
-        'process_current_folder_only': str(DFLT_PROCESS_CURRENT_FOLDER_ONLY),
-        'preserve_timestamps': str(DFLT_PRESERVE_TIMESTAMPS),
-      }
-    else:
+    section = self.config['DEFAULT']
+    invalid = []  # Invalid "key = value" entries, reported once below
+
+    def load(key, var, get, is_valid=lambda value: True):
+      """Sets var from the config key; var keeps its default if the key is missing or invalid."""
+      if key not in section:
+        return  # Missing key: silently keep the default
       try:
-        # Set the values using the loaded configuration or defaults
-        self.ffmpeg_path.set(self.config['DEFAULT'].get('ffmpeg_path', DFLT_FFMPEG_PATH))
-        self.tempo.set(float(self.config['DEFAULT'].get('tempo', str(DFLT_TEMPO))))
-        self.src_dir.set(self.config['DEFAULT'].get('src_dir', DFLT_SRC_DIR))
-        self.dst_dir.set(self.config['DEFAULT'].get('dst_dir', DFLT_DST_DIR))
-        self.n_threads.set(int(self.config['DEFAULT'].get('n_threads', str(DFLT_N_THREADS))))
-        self.use_compression_var.set(self.config['DEFAULT'].get('use_compression', DFLT_USE_COMPRESSION_OPTION).lower())
-        self.process_current_folder_var.set(self.config['DEFAULT'].get('process_current_folder_only', str(DFLT_PROCESS_CURRENT_FOLDER_ONLY)).lower() == 'true')
-        self.overwrite_options.set(self.config['DEFAULT'].get('overwrite_option', DFLT_OVERWRITE_OPTION))
-        pt_val = self.config['DEFAULT'].getboolean('preserve_timestamps', DFLT_PRESERVE_TIMESTAMPS)
-        self.preserve_timestamps.set(pt_val)
-      except Exception as e:
-        messagebox.showerror("Config Error", f"Could not load config file: {e}")
+        value = get(key)
+        if not is_valid(value):
+          raise ValueError(value)
+        var.set(value)
+      except (ValueError, configparser.Error):
+        invalid.append(f"{key} = {section.get(key, raw=True)}  (using {var.get()!r})")
+
+    # Each key is parsed on its own, so one bad value does not stop the others from loading
+    load('ffmpeg_path', self.ffmpeg_path, section.get)
+    load('tempo', self.tempo, section.getfloat, lambda tempo: 0 < tempo <= 2)
+    load('src_dir', self.src_dir, section.get)
+    load('dst_dir', self.dst_dir, section.get)
+    load('n_threads', self.n_threads, section.getint, lambda n: 1 <= n <= DFLT_N_THREADS_MAX)
+    load('use_compression', self.use_compression_var, section.getboolean)
+    load('process_current_folder_only', self.process_current_folder_var, section.getboolean)
+    load('overwrite_option', self.overwrite_options, section.get, lambda option: option in OVERWRITE_OPTIONS)
+    load('preserve_timestamps', self.preserve_timestamps, section.getboolean)
+
+    if invalid:
+      msg = "Invalid values in the config file (defaults used instead):\n" + "\n".join(invalid)
+      logging.warning(msg)
+      messagebox.showerror("Config Error", msg)
 
 
   #############################################################################
@@ -276,7 +281,7 @@ class AudioProcessor:
 
     self.overwrite_options_combobox = ttk.Combobox(file_opts_frame,
       textvariable=self.overwrite_options,
-      values=[ "Skip existing files", "Overwrite existing files", "Rename existing files"],
+      values=OVERWRITE_OPTIONS,
       state="readonly")
     self.overwrite_options_combobox.pack(side=tk.LEFT)
 
@@ -885,6 +890,10 @@ class AudioProcessor:
     if not success:
       messagebox.showerror("Executable Not Found", error_msg)
       return
+
+    # Safety net: with 0 worker threads finish_processing() would never run
+    if self.n_threads.get() < 1:
+      self.n_threads.set(1)
 
     self.status_text.config(state=tk.NORMAL)
     self.status_text.delete(1.0, tk.END)
