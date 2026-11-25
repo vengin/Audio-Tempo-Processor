@@ -678,7 +678,7 @@ class AudioProcessor:
       with self.processed_files_lock:
         self.error_files += 1
         self.files_completed_attempt += 1 # Count as completed attempt (with error)
-      raise
+      # Do not re-raise: one bad file must not stop the worker
     finally:
       # Ensure process is removed from active processes even if error occurs
       with self.processes_lock:
@@ -755,10 +755,8 @@ class AudioProcessor:
               msg=f"Could not get audio file metadata for {full_path}. Marking as errored."
               logging.error(msg)
               self.status_update_queue.put(msg)
-              self.file_info[relative_path] = {"duration": 0, "skipped": False, "errored": True}
               # self.error_files will be incremented in process_file if this file is picked up for processing
-              # Ensure file_info is populated even on failure to avoid KeyError later
-              self.file_info[relative_path] = {"duration": 0, "skipped": True}
+              self.file_info[relative_path] = {"duration": 0, "skipped": False, "errored": True}
 
           # Update the status_text every second, replacing text (instead of adding new lines)
           current_time = time.time()
@@ -810,8 +808,15 @@ class AudioProcessor:
           self.queue.task_done()
           break
 
-        self.process_file(file_path, relative_path, self.progress_bars[thread_index])
-        self.queue.task_done()
+        try:
+          self.process_file(file_path, relative_path, self.progress_bars[thread_index])
+        except Exception as e:  # Never let one file kill the worker; continue with the next one
+          if not self.is_shutting_down:
+            msg = f"Error in worker {thread_index}: {e}"
+            self.status_update_queue.put(msg)
+            logging.exception(msg)
+        finally:
+          self.queue.task_done()  # Exactly once per queued item
 
         # Check if this was the last file
         if len(self.processed_files_set) >= self.total_files:
@@ -827,8 +832,7 @@ class AudioProcessor:
           msg = f"Error in worker {thread_index}: {e}"
           self.status_update_queue.put(msg)
           logging.exception(msg)
-        self.queue.task_done()  # Ensure task is marked as done even on error
-        break
+        continue
 
     with self.active_threads_lock:  # Use the shared lock to safely decrement active_threads
       self.active_threads -= 1
