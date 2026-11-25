@@ -231,7 +231,8 @@ class AudioProcessor:
   #############################################################################
   def save_config(self):
     """Saves application configuration to tempo_config.ini."""
-    if self.validate_tempo():
+    # An invalid tempo is silently saved as the default (no dialog while the app is closing)
+    if self.validate_tempo(show_error=False):
       self.config['DEFAULT']['tempo'] = str(self.tempo.get())
     else:
       self.config['DEFAULT']['tempo'] = str(DFLT_TEMPO)
@@ -831,7 +832,10 @@ class AudioProcessor:
     """Handles window closing event, saving configuration."""
     logging.info("Starting application shutdown sequence...")
     self.is_shutting_down = True
-    self.save_config()
+    try:
+      self.save_config()
+    except Exception as e:  # A failed save must never keep the window from closing
+      logging.exception(f"Error saving config: {e}")
 
     # Kill all FFMPEG processes first
     self.kill_active_processes()
@@ -1050,17 +1054,19 @@ class AudioProcessor:
 
 
   #############################################################################
-  def validate_tempo(self):
-    """Validates the tempo value."""
+  def validate_tempo(self, show_error=True):
+    """Validates the tempo value; shows an error dialog for an invalid value if show_error is set."""
     try:
       tempo = float(self.tempo.get())
-      if tempo <= 0 or tempo > 2:
-        messagebox.showerror("Invalid Tempo", "Tempo must be greater than 0 and less than 2.")
-        return False
-      return True
-    except ValueError:
-      messagebox.showerror("Invalid Tempo", "Please enter a valid number for tempo.")
-      return False
+    except (tk.TclError, ValueError):  # DoubleVar.get() raises TclError for non-numeric/empty text
+      msg = "Please enter a valid number for tempo."
+    else:
+      if 0 < tempo <= 2:
+        return True
+      msg = "Tempo must be greater than 0 and less than 2."
+    if show_error:
+      messagebox.showerror("Invalid Tempo", msg)
+    return False
 
 
   #############################################################################
