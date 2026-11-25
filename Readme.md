@@ -79,7 +79,7 @@ The FFMPEG command used for **tempo (without compression)** is the following:
   ffmpeg_command = [
     str(self.ffmpeg_path.get()),
     "-i", src_file_path,  # input file
-    "-filter:a", f"atempo={self.tempo.get()}",  # tempo audio filter
+    "-filter:a", self.build_atempo_filter(self.tempo.get()),  # tempo audio filter
     "-vn",  # Disable video stream
     dst_file_path,  # output file
     "-y",  # Force overwrite output file
@@ -89,6 +89,8 @@ The FFMPEG command used for **tempo (without compression)** is the following:
     "-stats",
   ]
   ```
+FFmpeg's `atempo` filter only accepts factors between 0.5 and 2.0, so tempos below 0.5 are built as a chain of `atempo` filters whose product is the requested tempo (e.g. 0.3 -> `atempo=0.5,atempo=0.6`).
+
 When **Compression** is enabled, additional parameters are added:
   ```
   # Compression cmd example: "codec:a libmp3lame -q:a 7 -ar 22050"

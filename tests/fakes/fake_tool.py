@@ -119,7 +119,10 @@ def ffmpeg(argv):
 
     filters = ",".join(str(v) for k in ("-filter:a", "-af", "-filter_complex") for v in opts.get(k, []))
     tempo = 1.0
-    for factor in re.findall(r"atempo=([0-9.]+)", filters):
+    for factor in re.findall(r"atempo=([0-9.eE+-]+)", filters):
+        if not 0.5 <= float(factor) <= 100.0:  # like real ffmpeg: atempo accepts [0.5, 100]
+            write_err(f"[Parsed_atempo_0] Value {factor} for parameter 'tempo' out of range [0.5 - 100]\n")
+            return 1
         tempo *= float(factor)
     out_duration = float(spec["duration"]) / tempo if tempo else 0.0
 

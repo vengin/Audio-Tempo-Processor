@@ -413,6 +413,18 @@ class AudioProcessor:
 
 
   #############################################################################
+  def build_atempo_filter(self, tempo):
+    """Builds an atempo filter chain; each atempo factor must be within [0.5, 2.0]."""
+    # E.g. 0.3 -> "atempo=0.5,atempo=0.6" (product of the factors equals the tempo)
+    factors = []
+    while tempo < 0.5:
+      factors.append(0.5)
+      tempo /= 0.5
+    factors.append(tempo)
+    return ",".join(f"atempo={f:.10g}" for f in factors)  # .10g: no float noise
+
+
+  #############################################################################
   def generate_ffmpeg_command(self, src_file_path, dst_file_path):
     """Generates the FFMPEG command with tempo and optional compression."""
     # Convert paths to string and handle potential encoding issues
@@ -425,7 +437,7 @@ class AudioProcessor:
     ffmpeg_command = [
       str(self.ffmpeg_path.get()),
       "-i", src_file_path,
-      "-filter:a", f"atempo={self.tempo.get()}",  # tempo audio filter
+      "-filter:a", self.build_atempo_filter(self.tempo.get()),  # tempo audio filter
       "-vn",  # Disable video stream
 #      "-b:a", f"{bit_rate}k",  # Fixed Bit-Rate
       dst_file_path,
@@ -1063,7 +1075,7 @@ class AudioProcessor:
     else:
       if 0 < tempo <= 2:
         return True
-      msg = "Tempo must be greater than 0 and less than 2."
+      msg = "Tempo must be greater than 0 and at most 2."
     if show_error:
       messagebox.showerror("Invalid Tempo", msg)
     return False
