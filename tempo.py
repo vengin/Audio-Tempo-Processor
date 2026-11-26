@@ -880,12 +880,11 @@ class AudioProcessor:
       progress_bar.grid(row=9 + i, column=1)
       self.progress_bars.append(progress_bar)
 
-    # Create overall (total) progress bar
-    ttk.Label(self.master, text="Overall progress:").grid(row=8, column=0, sticky=tk.W, padx=5)
-    self.total_progress = CustomProgressBar(self.master, use_bold_font=True, width=1202, height=25)
-    self.total_progress.grid(row=8, column=1, pady=10)  # Place it above progress bars for processed files
-    self.total_progress.set_progress(0)
-    self.total_progress.set_display_text("0%  0/0")
+    # Create overall (total) progress bar once; later runs reuse it (no widget pile-up)
+    if getattr(self, 'total_progress', None) is None:
+      ttk.Label(self.master, text="Overall progress:").grid(row=8, column=0, sticky=tk.W, padx=5)
+      self.total_progress = CustomProgressBar(self.master, use_bold_font=True, width=1202, height=25)
+      self.total_progress.grid(row=8, column=1, pady=10)  # Place it above progress bars for processed files
 
     for progress_bar in self.progress_bars:
       progress_bar.set_progress(0)
