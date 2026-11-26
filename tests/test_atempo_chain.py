@@ -28,6 +28,7 @@ def test_atempo_chain_factors_in_range_and_product_matches(env, tempo, use_compr
   env.app.tempo.set(tempo)
   env.app.use_compression_var.set(use_compression)
 
+  env.app.settings = env.app.snapshot_settings()  # Normally taken by start_processing()
   factors = atempo_factors(filter_value(env.app.generate_ffmpeg_command("in.mp3", "out.mp3")))
 
   values = [float(f) for f in factors]
@@ -39,6 +40,7 @@ def test_atempo_chain_factors_in_range_and_product_matches(env, tempo, use_compr
 @pytest.mark.parametrize("tempo", [2.0, 1.8, 1.0, 0.5])
 def test_tempo_in_range_uses_single_atempo(env, tempo):
   env.app.tempo.set(tempo)
+  env.app.settings = env.app.snapshot_settings()  # Normally taken by start_processing()
   factors = atempo_factors(filter_value(env.app.generate_ffmpeg_command("in.mp3", "out.mp3")))
   assert len(factors) == 1
   assert float(factors[0]) == tempo
@@ -46,6 +48,7 @@ def test_tempo_in_range_uses_single_atempo(env, tempo):
 
 def test_tempo_0_3_chain_is_clean(env):
   env.app.tempo.set(0.3)
+  env.app.settings = env.app.snapshot_settings()  # Normally taken by start_processing()
   value = filter_value(env.app.generate_ffmpeg_command("in.mp3", "out.mp3"))
   assert value == "atempo=0.5,atempo=0.6"
 

@@ -30,6 +30,7 @@ def test_scan_picks_up_supported_extensions_only(env):
   for name in ("c.am4b", "dm4b", "xwav", "notes.txt"):
     env.audio(name)
 
+  env.app.settings = env.app.snapshot_settings()  # Normally taken by start_processing()
   env.app.queue_audio_files()
 
   assert queued_paths(env.app) == sorted(expected)

@@ -13,6 +13,7 @@ import queue
 import time
 import logging
 import re
+from collections import namedtuple
 
 # Default values for the application
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -33,6 +34,11 @@ DFLT_PROCESS_CURRENT_FOLDER_ONLY = False # Process subfolders by default
 DFLT_PRESERVE_TIMESTAMPS = True
 GUI_TIMEOUT = 0.3 # in seconds
 UPDATE_STATUS_TIMEOUT = 1 # in seconds
+
+# Immutable snapshot of the processing settings, taken when a run starts (plain values, resolved paths)
+ProcessingSettings = namedtuple("ProcessingSettings", (
+  "ffmpeg_path", "tempo", "src_dir", "dst_dir", "n_threads", "overwrite_option",
+  "use_compression", "process_current_folder_only", "preserve_timestamps"))
 
 
 #############################################################################
@@ -152,6 +158,7 @@ class AudioProcessor:
     self.status_text = None
     self.start_time = None
     self.use_compression = False
+    self.settings = None  # ProcessingSettings of the current run (see snapshot_settings)
     self.processing_complete = False
     self.processed_files_set = set()
     self.processed_dst_files_set = set()  # Track actual destination file paths
@@ -450,10 +457,10 @@ class AudioProcessor:
 
     # Cmd example: ffmpeg.exe -i i.mp3 -codec:a libmp3lame -q:a 7 -ar 22050 -filter:a atempo=1.8 -vn -hide_banner -loglevel error -stats o.mp3 -y
     ffmpeg_command = [
-      str(self.ffmpeg_path.get()),
+      str(self.settings.ffmpeg_path),
       "-nostdin",  # Never read (interactive commands) from stdin
       "-i", src_file_path,
-      "-filter:a", self.build_atempo_filter(self.tempo.get()),  # tempo audio filter
+      "-filter:a", self.build_atempo_filter(self.settings.tempo),  # tempo audio filter
       "-vn",  # Disable video stream
 #      "-b:a", f"{bit_rate}k",  # Fixed Bit-Rate
       "-f", "mp3",  # Explicit format: the temporary file name does not end with .mp3
@@ -466,7 +473,7 @@ class AudioProcessor:
     ]
     # Compression cmd example: "codec:a libmp3lame -q:a 7 -ar 22050"
     # Full cmd example: ffmpeg.exe -i i.mp3 -codec:a libmp3lame -q:a 7 -ar 22050 -filter:a atempo=1.8 -vn -hide_banner -loglevel error -stats o.mp3 -y
-    if self.use_compression_var.get():
+    if self.settings.use_compression:
       ffmpeg_compression_params = [
         "-codec:a", "libmp3lame",  # LAME (Lame Ain't an MP3 Encoder) MP3 encoder wrapper
         "-q:a", "7",  # quality setting for VBR
@@ -703,7 +710,7 @@ class AudioProcessor:
         outcome = "error"  # monitor_progress() already reported the failure
 
       # Preserve modification time if enabled and process finished successfully
-      if self.preserve_timestamps.get() and not self.is_shutting_down and return_code == 0:
+      if self.settings.preserve_timestamps and not self.is_shutting_down and return_code == 0:
         try:
           original_mtime = os.stat(src_file_path).st_mtime
           # Use current access time of the destination file
@@ -771,7 +778,7 @@ class AudioProcessor:
   #############################################################################
   def queue_audio_files(self):
     """Find, count, queue audio files, and pre-calculate output sizes."""
-    src_dir = self.src_dir.get()
+    settings = self.settings  # Never read Tk variables during the scan
     self.total_files = 0
     self.total_src_sz = 0
     self.queue = queue.Queue()
@@ -782,16 +789,16 @@ class AudioProcessor:
 
     last_update_time = time.time()
 
-    resolved_src_dir = self.resolve_path(src_dir)
-    resolved_dst_dir = self.resolve_path(self.dst_dir.get())
+    resolved_src_dir = settings.src_dir
+    resolved_dst_dir = settings.dst_dir
     dst_dir_key = self.real_path_key(resolved_dst_dir)
-    overwrite_option = self.overwrite_options.get()
+    overwrite_option = settings.overwrite_option
     claimed = {}  # real_path_key(output) -> relative path of the source writing it in this run
 
     for root, dirs, files in os.walk(resolved_src_dir):
       dirs.sort()  # Deterministic order: the first source claims a shared output
       # If processing only current folder, clear dirs so os.walk doesn't traverse deeper
-      if self.process_current_folder_var.get():
+      if settings.process_current_folder_only:
         dirs[:] = []
       # Destination inside the source tree: do not pick up its outputs as inputs
       dirs[:] = [d for d in dirs if self.real_path_key(os.path.join(root, d)) != dst_dir_key]
@@ -820,9 +827,9 @@ class AudioProcessor:
           else:
             claimed[self.real_path_key(dst_file_path)] = relative_path
             # Get audio file metadata and calculate size
-            duration, success = self.get_metadata_info(self.ffmpeg_path.get(), full_path)
+            duration, success = self.get_metadata_info(settings.ffmpeg_path, full_path)
             if success:
-              duration_tempo = duration/self.tempo.get()
+              duration_tempo = duration/settings.tempo
               self.file_info[relative_path] = {"duration": duration_tempo, "skipped": False, "errored": False,
                 "dst": dst_file_path, "msg": dst_msg,
                 "replace_existing": overwrite_option == "Overwrite existing files"}
@@ -864,7 +871,7 @@ class AudioProcessor:
   #############################################################################
   def start_process_files_threads(self):
     """Starts the file processing threads."""
-    num_threads = min(self.n_threads.get(), self.total_files)
+    num_threads = min(self.settings.n_threads, self.total_files)
     self.active_threads = num_threads
 
     for i in range(num_threads):
@@ -998,6 +1005,9 @@ class AudioProcessor:
     if self.n_threads.get() < 1:
       self.n_threads.set(1)
 
+    # From here on only the snapshot is used: later edits of the fields do not affect this run
+    self.settings = self.snapshot_settings()
+
     self.status_text.config(state=tk.NORMAL)
     self.status_text.delete(1.0, tk.END)
     self.status_text.config(state=tk.DISABLED)
@@ -1032,7 +1042,7 @@ class AudioProcessor:
       return
 
     # Create progress bars dynamically
-    n_progress_bars = min(self.total_files, self.n_threads.get())
+    n_progress_bars = min(self.total_files, self.settings.n_threads)
     self.progress_bars = []
     self.progress_bars_idx = []
     for i in range(n_progress_bars):
@@ -1065,6 +1075,22 @@ class AudioProcessor:
     self.master.update_idletasks()
     logging.info(msg)
     self.start_process_files_threads()
+
+
+  #############################################################################
+  def snapshot_settings(self):
+    """Returns the current (validated) GUI settings as an immutable ProcessingSettings."""
+    return ProcessingSettings(
+      ffmpeg_path=str(self.ffmpeg_path.get()),
+      tempo=float(self.tempo.get()),
+      src_dir=self.resolve_path(self.src_dir.get().strip()),
+      dst_dir=self.resolve_path(self.dst_dir.get().strip()),
+      n_threads=int(self.n_threads.get()),
+      overwrite_option=self.overwrite_options.get(),
+      use_compression=bool(self.use_compression_var.get()),
+      process_current_folder_only=bool(self.process_current_folder_var.get()),
+      preserve_timestamps=bool(self.preserve_timestamps.get()),
+    )
 
 
   #############################################################################
