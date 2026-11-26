@@ -336,6 +336,11 @@ class AudioProcessor:
   #############################################################################
   def create_widgets(self):
     """Creates and arranges GUI elements."""
+    # Resizable layout: column 1 (fields, progress bars) takes the extra width, row 7 (status) the extra height
+    self.master.columnconfigure(1, weight=1)
+    self.master.rowconfigure(7, weight=1)
+    self.master.minsize(640, 400)  # Shrinking further would hide the controls
+
     # Tempo
     ttk.Label(self.master, text="Tempo:").grid(row=0, column=0, sticky=tk.W, padx=5)
     tempo_entry = ttk.Entry(self.master, textvariable=self.tempo, width=5)
@@ -344,11 +349,11 @@ class AudioProcessor:
 
     # Source Directory Path
     ttk.Button(self.master, text="SrcDir", command=self.browse_src_dir).grid(row=1, column=0)
-    ttk.Entry(self.master, textvariable=self.src_dir, width=200).grid(row=1, column=1, sticky=tk.W)
+    ttk.Entry(self.master, textvariable=self.src_dir, width=200).grid(row=1, column=1, sticky=tk.EW, padx=(0, 5))
 
     # Destination Directory Path
     ttk.Button(self.master, text="DstDir", command=self.browse_dst_dir).grid(row=2, column=0)
-    ttk.Entry(self.master, textvariable=self.dst_dir, width=200).grid(row=2, column=1, sticky=tk.W)
+    ttk.Entry(self.master, textvariable=self.dst_dir, width=200).grid(row=2, column=1, sticky=tk.EW, padx=(0, 5))
 
     # Number of threads 1-DFLT_N_THREADS_MAX
     ttk.Label(self.master, text="Number of threads:").grid(row=3, column=0, sticky=tk.W, padx=5)
@@ -945,14 +950,14 @@ class AudioProcessor:
 
       # Create progress bar
       progress_bar = CustomProgressBar(self.master, width=1202, height=20)
-      progress_bar.grid(row=9 + i, column=1)
+      progress_bar.grid(row=9 + i, column=1, sticky=tk.EW, padx=(0, 5))  # Redrawn on resize
       self.progress_bars.append(progress_bar)
 
     # Create overall (total) progress bar once; later runs reuse it (no widget pile-up)
     if getattr(self, 'total_progress', None) is None:
       ttk.Label(self.master, text="Overall progress:").grid(row=8, column=0, sticky=tk.W, padx=5)
       self.total_progress = CustomProgressBar(self.master, use_bold_font=True, width=1202, height=25)
-      self.total_progress.grid(row=8, column=1, pady=10)  # Place it above progress bars for processed files
+      self.total_progress.grid(row=8, column=1, pady=10, sticky=tk.EW, padx=(0, 5))  # Place it above progress bars for processed files
 
     for progress_bar in self.progress_bars:
       progress_bar.set_progress(0)
