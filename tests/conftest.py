@@ -163,11 +163,12 @@ def pump(root, seconds=0.2):
 
 @pytest.fixture
 def make_app(tmp_path, monkeypatch, fake_bin):
-  """Factory: make_app(config=None|dict|False) -> env namespace.
+  """Factory: make_app(config=None|dict|False, before_app=None) -> env namespace.
 
   config=None  -> write a sensible default test config (fake ffmpeg, tmp src/dst, 2 threads)
   config=dict  -> default test config updated with these values (a value of None removes the key)
   config=False -> do not write any config file (first-run scenario)
+  before_app   -> optional callable(root), called with the Tk root before AudioProcessor is built
   """
   # Collect earlier tests' Tk objects now, on the main thread: if the GC finalised their Tk
   # Variables later on a worker/reader thread, that thread could block forever in Tk.
@@ -194,7 +195,7 @@ def make_app(tmp_path, monkeypatch, fake_bin):
 
   created = []
 
-  def factory(config=None):
+  def factory(config=None, before_app=None):
     if config is not False:
       values = dict(
         ffmpeg_path=fake_bin, tempo=2.0, src_dir=str(src), dst_dir=str(dst), n_threads=2,
@@ -206,6 +207,8 @@ def make_app(tmp_path, monkeypatch, fake_bin):
       write_config(cfg_path, **values)
     root = tk.Tk()
     root.withdraw()
+    if before_app is not None:
+      before_app(root)
     app = tempo.AudioProcessor(root)
 
     def audio(relpath, **spec):

@@ -33,6 +33,7 @@ DFLT_USE_COMPRESSION_OPTION = False  # No compression by default
 DFLT_PROCESS_CURRENT_FOLDER_ONLY = False # Process subfolders by default
 DFLT_PRESERVE_TIMESTAMPS = True
 GUI_TIMEOUT = 0.3 # in seconds
+GUI_PUMP_INTERVAL = 50 # in ms; how often the main thread drains the GUI event queue
 UPDATE_STATUS_TIMEOUT = 1 # in seconds
 
 # Immutable snapshot of the processing settings, taken when a run starts (plain values, resolved paths)
@@ -165,25 +166,21 @@ class AudioProcessor:
     self.processing_complete_event = threading.Event()
     self.active_processes = []  # Add list to track FFMPEG processes
     self.processes_lock = threading.Lock()  # Add lock for thread-safe access
-    self.active_threads_lock = threading.Lock()  # Lock for active_threads counter
     self.finish_processing_lock = threading.Lock()  # Lock for finish_processing guard
 
     # Create GUI elements
     self.create_widgets()
     # Initialize threading components
     self.queue = queue.Queue()
-    self.gui_queue = queue.Queue()  # Queue for GUI updates
+    # Worker threads never touch Tk: they post plain-data events here, drained by process_gui_queue()
+    self.gui_queue = queue.Queue()
+    self.gui_pump_id = None  # after() id of the scheduled process_gui_queue() call
     self.threads = []
 
     # Bind the save_config method to the window close event.
     self.master.protocol("WM_DELETE_WINDOW", self.on_closing)
 
     logging.info("AudioProcessor initialized")
-
-    self.status_update_queue = queue.Queue()
-    self.status_update_thread = threading.Thread(target=self.process_status_updates, daemon=True) # Explicitly set daemon
-    self.status_update_thread.start()
-    logging.info("Status update thread started.")
 
     # Using this flag for more gracefull shutdown, if closing application while files are still processed
     self.is_shutting_down = False
@@ -532,10 +529,7 @@ class AudioProcessor:
             with self.processed_seconds_arr_lock:
               self.processed_seconds_arr[relative_path] = processed_seconds #Store by filename
             progress = min(100, (processed_seconds / dst_time) * 100) if dst_time > 0 else 0 # Do not exceed 100%
-            progress_bar.set_progress(progress)
-            self.master.update_idletasks()
-
-            self.update_total_progress()
+            self.gui_queue.put(("progress", progress_bar, progress))
             time.sleep(GUI_TIMEOUT)
 
         except queue.Empty:
@@ -546,7 +540,7 @@ class AudioProcessor:
     except Exception as e:
       logging.exception(f"Error monitoring progress for {relative_path}: {e}")
     finally:
-      progress_bar.set_progress(100)
+      self.gui_queue.put(("progress", progress_bar, 100))
       # stderr EOF does not mean ffmpeg has exited: wait for its exit code
       return_code = None
       while process is not None:
@@ -565,22 +559,21 @@ class AudioProcessor:
         if last_msg_line:
           msg += f": {last_msg_line}"
         logging.error(msg)
-        self.status_update_queue.put(msg)
-      self.master.update_idletasks()
+        self.post_status(msg)
       stderr_thread.join()
     return return_code
 
 
   #############################################################################
-  def update_total_progress(self):
-    """Updates the total progress bar based on cumulative processed size."""
+  def update_total_progress(self, force=False):
+    """Updates the total progress bar based on cumulative processed size (main thread only)."""
     if self.is_shutting_down:
       return
 
     current_time = time.time()
 
-    # Only update GUI at specified intervals >= GUI_TIMEOUT
-    if not hasattr(self, '_last_progress_update') or \
+    # Only update GUI at specified intervals >= GUI_TIMEOUT (or when a file finished)
+    if force or not hasattr(self, '_last_progress_update') or \
        (current_time - self._last_progress_update) >= GUI_TIMEOUT:
       self._last_progress_update = current_time
 
@@ -609,11 +602,6 @@ class AudioProcessor:
         total_progress_message = f"100%  {files_completed}/{self.total_files}"
         self.total_progress.set_progress(100)
         self.total_progress.set_display_text(total_progress_message)
-        try:
-          self.master.after(100, self.finish_processing)
-        except tk.TclError:
-          logging.debug("GUI already closed, skipping final progress update")
-
 
 
   #############################################################################
@@ -633,16 +621,14 @@ class AudioProcessor:
       # Check if file was errored during metadata gathering
       if file_data["errored"]:
         if file_data.get("error_msg"):
-          self.status_update_queue.put(file_data["error_msg"])
-        progress_bar.set_display_text(f"Error: {relative_path}")
-        progress_bar.set_progress(100)
+          self.post_status(file_data["error_msg"])
+        self.post_bar(progress_bar, f"Error: {relative_path}", 100)
         outcome = "error"
         return  # Do not process errored files
 
       # Check if file should be skipped
       if file_data["skipped"]:
-        progress_bar.set_display_text(f"Skipping: {relative_path}") # More explicit message
-        progress_bar.set_progress(100)
+        self.post_bar(progress_bar, f"Skipping: {relative_path}", 100) # More explicit message
         outcome = "skipped"
         return  # Do not process skipped files
 
@@ -650,13 +636,12 @@ class AudioProcessor:
       dst_file_path = file_data["dst"]
       if not file_data["replace_existing"] and os.path.exists(dst_file_path):  # Appeared after the scan
         msg = f"Skipping: {relative_path}"
-        self.status_update_queue.put(msg)
+        self.post_status(msg)
         logging.debug(msg)
-        progress_bar.set_display_text(msg)
-        progress_bar.set_progress(100)
+        self.post_bar(progress_bar, msg, 100)
         outcome = "skipped"
         return
-      self.status_update_queue.put(file_data["msg"])
+      self.post_status(file_data["msg"])
       logging.debug(file_data["msg"])
       os.makedirs(os.path.dirname(dst_file_path), exist_ok=True)
 
@@ -669,9 +654,8 @@ class AudioProcessor:
       if self.real_path_key(final_dst_path) == self.real_path_key(src_file_path):
         msg = f"Error processing {relative_path}: output file would overwrite the source file"
         logging.error(msg)
-        self.status_update_queue.put(msg)
-        progress_bar.set_display_text(f"Error: {relative_path}")
-        progress_bar.set_progress(100)
+        self.post_status(msg)
+        self.post_bar(progress_bar, f"Error: {relative_path}", 100)
         outcome = "error"
         return
 
@@ -684,7 +668,7 @@ class AudioProcessor:
       dst_time = file_data["duration"]
 
       # Display processed filename in progress bar
-      progress_bar.set_display_text(os.path.basename(dst_file_path))
+      self.post_bar(progress_bar, os.path.basename(dst_file_path))
 
       # Generate ffmpeg command with tempo and optional compression
       ffmpeg_command = self.generate_ffmpeg_command(src_file_path, dst_file_path)
@@ -720,8 +704,6 @@ class AudioProcessor:
         except Exception as e:
           logging.warning(f"Failed to preserve modification time for {relative_path}: {e}")
 
-      self.master.update_idletasks()
-
       # Remove process from active processes list
       with self.processes_lock:
         if process in self.active_processes:
@@ -730,7 +712,7 @@ class AudioProcessor:
     except Exception as e:
       msg = f"Error processing {relative_path}: {e}"
       logging.exception(msg)
-      self.status_update_queue.put(msg)
+      self.post_status(msg)
       outcome = "error"  # Also if the failure happened after a successful conversion
       # Do not re-raise: one bad file must not stop the worker
     finally:
@@ -758,8 +740,7 @@ class AudioProcessor:
           self.skipped_files += 1
         elif outcome == "error":
           self.error_files += 1
-      if not self.is_shutting_down:
-        self.update_total_progress() # Update total progress after each file
+      self.gui_queue.put(("file_done",))  # Main thread updates the total progress
 
 
   #############################################################################
@@ -840,7 +821,7 @@ class AudioProcessor:
             else:
               msg=f"Could not get audio file metadata for {full_path}. Marking as errored."
               logging.error(msg)
-              self.status_update_queue.put(msg)
+              self.post_status(msg)
               # Counted as error in process_file()
               self.file_info[relative_path] = {"duration": 0, "skipped": False, "errored": True}
 
@@ -899,7 +880,7 @@ class AudioProcessor:
         except Exception as e:  # Never let one file kill the worker; continue with the next one
           if not self.is_shutting_down:
             msg = f"Error in worker {thread_index}: {e}"
-            self.status_update_queue.put(msg)
+            self.post_status(msg)
             logging.exception(msg)
         finally:
           self.queue.task_done()  # Exactly once per queued item
@@ -916,17 +897,12 @@ class AudioProcessor:
       except Exception as e:
         if not self.is_shutting_down:
           msg = f"Error in worker {thread_index}: {e}"
-          self.status_update_queue.put(msg)
+          self.post_status(msg)
           logging.exception(msg)
         continue
 
-    with self.active_threads_lock:  # Use the shared lock to safely decrement active_threads
-      self.active_threads -= 1
-      if self.active_threads == 0 and not self.is_shutting_down:
-        try:
-          self.master.after(100, self.finish_processing)
-        except tk.TclError:
-          logging.debug("GUI already closed, skipping finish_processing call")
+    # Last event of this worker; process_gui_queue() finishes processing after the last one
+    self.gui_queue.put(("worker_done",))
 
 
   #############################################################################
@@ -934,6 +910,7 @@ class AudioProcessor:
     """Handles window closing event, saving configuration."""
     logging.info("Starting application shutdown sequence...")
     self.is_shutting_down = True
+    self.stop_gui_pump()
     try:
       self.save_config()
     except Exception as e:  # A failed save must never keep the window from closing
@@ -963,23 +940,6 @@ class AudioProcessor:
       thread.join(timeout=0.01)
       if thread.is_alive():
         logging.warning(f"Worker thread {thread.name} failed to stop gracefully")
-
-    # Clear status update queue
-    while not self.status_update_queue.empty():
-      try:
-        self.status_update_queue.get_nowait()
-        self.status_update_queue.task_done()  # Mark task as done
-      except queue.Empty:
-        break
-
-    # Stop status update thread
-    self.status_update_queue.put(None)
-    try:
-      self.status_update_thread.join(timeout=0.2)
-      if self.status_update_thread.is_alive():
-        logging.warning("Status update thread failed to stop gracefully")
-    except Exception as e:
-      logging.error(f"Error joining status update thread: {e}")
 
     self.master.destroy()
     logging.info("Application shutdown complete")
@@ -1075,6 +1035,7 @@ class AudioProcessor:
     self.master.update_idletasks()
     logging.info(msg)
     self.start_process_files_threads()
+    self.start_gui_pump()
 
 
   #############################################################################
@@ -1204,22 +1165,72 @@ class AudioProcessor:
 
 
   #############################################################################
-  def process_status_updates(self):
-    """Processes status updates from the queue."""
-    while True:
+  def post_status(self, message):
+    """Queues a status message (any thread); process_gui_queue() shows it."""
+    self.gui_queue.put(("status", message))
+
+
+  #############################################################################
+  def post_bar(self, progress_bar, text=None, progress=None):
+    """Queues a progress bar text/progress update (any thread)."""
+    if text is not None:
+      self.gui_queue.put(("text", progress_bar, text))
+    if progress is not None:
+      self.gui_queue.put(("progress", progress_bar, progress))
+
+
+  #############################################################################
+  def start_gui_pump(self):
+    """Starts draining the GUI event queue on the main thread."""
+    if self.gui_pump_id is None:
+      self.gui_pump_id = self.master.after(GUI_PUMP_INTERVAL, self.process_gui_queue)
+
+
+  #############################################################################
+  def stop_gui_pump(self):
+    """Stops the GUI event pump (main thread)."""
+    if self.gui_pump_id is not None:
       try:
-        message = self.status_update_queue.get(timeout=0.1)  # Short timeout to avoid blocking indefinitely
-        if message is None: # Check for exit signal
+        self.master.after_cancel(self.gui_pump_id)
+      except tk.TclError:
+        pass
+      self.gui_pump_id = None
+
+
+  #############################################################################
+  def process_gui_queue(self):
+    """Main thread: applies the events posted by worker threads, then reschedules itself."""
+    self.gui_pump_id = None
+    if self.is_shutting_down:
+      return
+    file_done = False
+    all_done = False
+    try:
+      while True:
+        try:
+          event = self.gui_queue.get_nowait()
+        except queue.Empty:
           break
-        self.update_status(message)
-        self.status_update_queue.task_done()
-      except queue.Empty:
-        if self.is_shutting_down:  # Check shutdown flag
-          break
-        continue
-      except Exception as e:
-        logging.exception("Error in status update thread: %s", e)
-        break
+        kind = event[0]
+        if kind == "status":
+          self.update_status(event[1])
+        elif kind == "progress":
+          event[1].set_progress(event[2])
+        elif kind == "text":
+          event[1].set_display_text(event[2])
+        elif kind == "file_done":
+          file_done = True
+        elif kind == "worker_done":
+          self.active_threads -= 1
+          all_done = self.active_threads <= 0  # Events are FIFO: every earlier event was applied
+      self.update_total_progress(force=file_done)
+      if all_done:
+        self.finish_processing()
+        return  # Nothing left to pump for this run
+    except tk.TclError as e:
+      logging.debug(f"GUI already closed, stopping GUI updates: {e}")
+      return
+    self.gui_pump_id = self.master.after(GUI_PUMP_INTERVAL, self.process_gui_queue)
 
 
   #############################################################################

@@ -25,8 +25,6 @@ for kind in ("showerror", "showwarning", "showinfo", "askyesno", "askokcancel", 
 root = tk.Tk()
 root.withdraw()
 app = tempo.AudioProcessor(root)
-app.is_shutting_down = True  # lets the status update thread exit
-app.status_update_thread.join(5)
 root.destroy()
 '''
 
@@ -55,7 +53,6 @@ def test_first_run_logs_go_to_log_file(tmp_path):
   # INFO format is the bare message
   assert "Config file not found. Using defaults." in session, f"tempo.log session:\n{session}"
   assert "AudioProcessor initialized" in session
-  assert "Status update thread started." in session
   # Nothing falls back to an implicit stderr handler
   assert "Config file not found" not in proc.stderr
 
