@@ -404,13 +404,10 @@ class AudioProcessor:
 
   #############################################################################
   def handle_overwrite(self, dst_file_path, relative_path):
-    """Handles overwrite logic based on user selection."""
+    """Handles overwrite logic based on user selection.
+    dst_file_path is the .mp3 output path; returns the path to write or None to skip."""
     msg = ""
     overwrite_option = self.overwrite_options.get()
-    dst_relative_path_base, ext = os.path.splitext(relative_path)
-    dst_relative_path = dst_relative_path_base + '.mp3'
-    resolved_dst_dir = self.resolve_path(self.dst_dir.get())
-    dst_file_path = os.path.join(resolved_dst_dir, dst_relative_path)
     if os.path.exists(dst_file_path):
       if overwrite_option == "Overwrite existing files":  # Overwrite existing
         msg = f"Overwriting: {relative_path}"
@@ -418,16 +415,17 @@ class AudioProcessor:
         logging.debug(msg)
         return dst_file_path
       elif overwrite_option == "Rename existing files":  # Rename instead of overwriting
-        base, ext = os.path.splitext(relative_path)
+        # Probe candidates with the .mp3 output extension (not the source extension)
+        base, ext = os.path.splitext(dst_file_path)
         i = 1
-        while os.path.exists(os.path.join(resolved_dst_dir, f"{base}({i}){ext}")):
+        while os.path.exists(f"{base}({i}){ext}"):
           i += 1
-        dst_file_path = os.path.join(resolved_dst_dir, f"{base}({i}){ext}")
+        dst_file_path = f"{base}({i}){ext}"
         msg = f"Renaming: {relative_path} to {os.path.basename(dst_file_path)}"
         self.status_update_queue.put(msg)  # Use queue for status updates
         logging.debug(msg)
         return dst_file_path
-      elif overwrite_option == "Skip existing files":  # Skip processing
+      else:  # Skip processing ("Skip existing files" or unknown option)
         msg = f"Skipping: {relative_path}"
         self.status_update_queue.put(msg)  # Use queue for status updates
         logging.debug(msg)
@@ -648,8 +646,13 @@ class AudioProcessor:
         return  # Do not process skipped files
 
       resolved_dst_dir = self.resolve_path(self.dst_dir.get())
-      dst_file_path = os.path.join(resolved_dst_dir, relative_path)
+      dst_file_path = os.path.join(resolved_dst_dir, os.path.splitext(relative_path)[0] + ".mp3")
       dst_file_path = self.handle_overwrite(dst_file_path, relative_path)
+      if dst_file_path is None:  # Output appeared after the scan (Skip)
+        progress_bar.set_display_text(f"Skipping: {relative_path}")
+        progress_bar.set_progress(100)
+        outcome = "skipped"
+        return
       os.makedirs(os.path.dirname(dst_file_path), exist_ok=True)
 
       # Ensure the destination path has .mp3 extension (as per generate_ffmpeg_command)
