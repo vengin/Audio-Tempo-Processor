@@ -34,6 +34,7 @@ DEFAULT_SPEC = {
     "hang": 0,              # seconds to sleep after progress, before finishing (to test killing)
     "stderr_hex": None,     # raw bytes (hex) written to stderr before progress (e.g. invalid UTF-8)
     "no_output": False,     # ffmpeg does not create the output file
+    "speed": "226x",        # value of "speed=" in the progress lines (e.g. "1.5x" or "N/A")
 }
 
 # ffmpeg options that do NOT take a value. Every other "-xxx" option consumes the next argument.
@@ -145,7 +146,7 @@ def ffmpeg(argv):
     steps = max(1, int(spec["steps"]))
     for i in range(1, steps + 1):
         t = out_duration * i / steps
-        write_err(f"size=  {i * 64}KiB time={fmt_time(t)} bitrate=  44.9kbits/s speed= 226x\r")
+        write_err(f"size=  {i * 64}KiB time={fmt_time(t)} bitrate=  44.9kbits/s speed={spec['speed']:>5}\r")
         if out is not None:
             out.write(" ")
             out.flush()

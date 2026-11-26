@@ -44,6 +44,26 @@ ProcessingSettings = namedtuple("ProcessingSettings", (
   "use_compression", "process_current_folder_only", "preserve_timestamps"))
 
 
+def format_eta(seconds):
+  """Remaining time as 'M:SS' or 'H:MM:SS', e.g. 75 -> '1:15', 3725 -> '1:02:05'."""
+  seconds = max(0, int(round(seconds)))
+  hours, rest = divmod(seconds, 3600)
+  minutes, seconds = divmod(rest, 60)
+  return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+
+def format_speed(speed):
+  """Processing speed (output seconds per wall-clock second), e.g. 1.53 -> '1.5x', 226.4 -> '226x'."""
+  return f"{speed:.1f}x" if speed < 10 else f"{speed:.0f}x"
+
+
+def progress_info(speed, remaining_seconds):
+  """'<speed>  ETA <time>' for a progress bar; '' if the speed is unknown or nothing remains."""
+  if not speed or speed <= 0 or remaining_seconds <= 0:
+    return ""
+  return f"{format_speed(speed)}  ETA {format_eta(remaining_seconds / speed)}"
+
+
 #############################################################################
 class CustomProgressBar(tk.Canvas):
   """
@@ -54,6 +74,7 @@ class CustomProgressBar(tk.Canvas):
     super().__init__(master, *args, **kwargs)
     self.progress_var = tk.DoubleVar()
     self.filename_var = tk.StringVar()
+    self.info_var = tk.StringVar()  # Speed/ETA shown after the filename (see set_info)
 
     # Set bald font based on parameter
     self.text_font = ('TkDefaultFont', 9, 'bold') if use_bold_font else ('TkDefaultFont', 9)
@@ -87,9 +108,12 @@ class CustomProgressBar(tk.Canvas):
       self.create_rectangle(2, 2, fill_width+2, height-2, fill="#A8D8A8")#, outline="")
 
     # Draw centered text
+    text = self.filename_var.get()
+    if self.info_var.get():
+      text += "     " + self.info_var.get()
     self.create_text(
       width / 2, height / 2,
-      text=self.filename_var.get(),
+      text=text,
       anchor="center",
       fill="black",
       font=self.text_font  # Bald font (optionally)
@@ -105,8 +129,16 @@ class CustomProgressBar(tk.Canvas):
 
   #############################################################################
   def set_display_text(self, display_text):
-    """Sets the display text (filename) and redraws the bar."""
+    """Sets the display text (filename), clears the speed/ETA info and redraws the bar."""
     self.filename_var.set(display_text)
+    self.info_var.set("")
+    self.draw_progress_bar()
+
+
+  #############################################################################
+  def set_info(self, info):
+    """Sets the speed/ETA info shown after the display text and redraws the bar."""
+    self.info_var.set(info)
     self.draw_progress_bar()
 
 
@@ -509,6 +541,7 @@ class AudioProcessor:
     stderr_thread.start()
 
     last_msg_line = ""  # Last non-progress stderr line (reported if ffmpeg fails)
+    start_time = time.monotonic()  # Fallback speed, if ffmpeg does not report one
     try:
       while True:
         try:
@@ -533,6 +566,11 @@ class AudioProcessor:
               self.processed_seconds_arr[relative_path] = processed_seconds #Store by filename
             progress = min(100, (processed_seconds / dst_time) * 100) if dst_time > 0 else 0 # Do not exceed 100%
             self.gui_queue.put(("progress", progress_bar, progress))
+            # Speed as reported by ffmpeg ("speed=N/A" early on: measure it from the elapsed time)
+            speed_match = re.search(r"speed=\s*(?P<speed>\d+(?:\.\d+)?)x", line)
+            elapsed = time.monotonic() - start_time
+            speed = float(speed_match['speed']) if speed_match else (processed_seconds / elapsed if elapsed > 0 else 0)
+            self.gui_queue.put(("info", progress_bar, progress_info(speed, dst_time - processed_seconds)))
             time.sleep(GUI_TIMEOUT)
 
         except queue.Empty:
@@ -544,6 +582,7 @@ class AudioProcessor:
       logging.exception(f"Error monitoring progress for {relative_path}: {e}")
     finally:
       self.gui_queue.put(("progress", progress_bar, 100))
+      self.gui_queue.put(("info", progress_bar, ""))  # File finished: no speed/ETA
       # stderr EOF does not mean ffmpeg has exited: wait for its exit code
       return_code = None
       while process is not None:
@@ -592,10 +631,17 @@ class AudioProcessor:
 
       total_progress_message = f"{total_progress_percentage}%  {files_completed}/{self.total_files}"
 
+      # Overall speed: output seconds of all threads together per wall-clock second of this run
+      elapsed = current_time - self.start_time if self.start_time else 0
+      overall_speed = total_processed_seconds / elapsed if elapsed > 0 else 0
+      remaining_seconds = self.total_dst_seconds - total_processed_seconds
+      total_progress_info = progress_info(overall_speed, remaining_seconds) if files_completed < self.total_files else ""
+
       # Wrap GUI updates in try-except
       try:
         self.total_progress.set_progress(total_progress_percentage)
         self.total_progress.set_display_text(total_progress_message)
+        self.total_progress.set_info(total_progress_info)
       except tk.TclError:
         logging.debug("GUI already closed, skipping progress update")
         return
@@ -888,7 +934,7 @@ class AudioProcessor:
 
     for progress_bar in self.progress_bars:
       progress_bar.set_progress(0)
-    self.total_progress.set_display_text("0%  0/0")
+    self.total_progress.set_display_text("0%  0/0")  # Also clears the previous run's speed/ETA
     self.total_progress.set_progress(0)
 
     self.start_time = time.time()
@@ -1245,6 +1291,8 @@ class AudioProcessor:
           event[1].set_progress(event[2])
         elif kind == "text":
           event[1].set_display_text(event[2])
+        elif kind == "info":
+          event[1].set_info(event[2])
         elif kind == "file_done":
           file_done = True
         elif kind == "worker_done":
