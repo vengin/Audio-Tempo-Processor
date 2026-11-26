@@ -73,11 +73,23 @@ def test_overall_bar_shows_speed_and_eta_then_clears(make_app, monkeypatch):
   assert total.info_var.get() == ""  # Run finished: no ETA left over
 
 
-def test_bar_text_combines_name_and_info(env):
+def text_items(bar):
+  """{text: (x, y, anchor, font)} of the bar's text items."""
+  return {bar.itemcget(i, "text"): (*bar.coords(i), bar.itemcget(i, "anchor"), bar.itemcget(i, "font"))
+          for i in bar.find_all() if bar.type(i) == "text"}
+
+
+def test_info_is_right_aligned_and_does_not_move_the_name(env):
   bar = tempo.CustomProgressBar(env.root, width=600, height=20)
   bar.set_display_text("a.mp3")
+  name_alone = text_items(bar)["a.mp3"]
   bar.set_info("2.0x  ETA 0:15")
-  texts = [bar.itemcget(item, "text") for item in bar.find_all() if bar.type(item) == "text"]
-  assert texts == ["a.mp3     2.0x  ETA 0:15"]
+  items = text_items(bar)
+  assert set(items) == {"a.mp3", "2.0x  ETA 0:15"}
+  assert items["a.mp3"] == name_alone  # Filename stays centered, unchanged
+  assert name_alone[2] == "center"
+  x, y, anchor, font = items["2.0x  ETA 0:15"]
+  assert (x, anchor) == (bar.winfo_width() - 8, "e")  # Right edge, inside the bar
+  assert font != name_alone[3]  # Own font
   bar.set_display_text("b.mp3")  # Next file: old speed/ETA must not stay
-  assert bar.info_var.get() == ""
+  assert bar.info_var.get() == "" and set(text_items(bar)) == {"b.mp3"}

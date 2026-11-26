@@ -119,10 +119,12 @@ class CustomProgressBar(tk.Canvas):
     super().__init__(master, *args, **kwargs)
     self.progress_var = tk.DoubleVar()
     self.filename_var = tk.StringVar()
-    self.info_var = tk.StringVar()  # Speed/ETA shown after the filename (see set_info)
+    self.info_var = tk.StringVar()  # Speed/ETA shown at the right edge (see set_info)
 
     # Set bald font based on parameter
     self.text_font = ('TkDefaultFont', 9, 'bold') if use_bold_font else ('TkDefaultFont', 9)
+    # Speed/ETA: fixed-width digits, so the changing numbers do not jitter
+    self.info_font = ('Consolas', 8)
 
     # Bind configure event to handle resizing
     self.bind("<Configure>", self.draw_progress_bar)
@@ -152,17 +154,25 @@ class CustomProgressBar(tk.Canvas):
     if fill_width > 0:
       self.create_rectangle(2, 2, fill_width+2, height-2, fill="#A8D8A8")#, outline="")
 
-    # Draw centered text
-    text = self.filename_var.get()
-    if self.info_var.get():
-      text += "     " + self.info_var.get()
+    # Draw centered text (the speed/ETA is drawn separately, so the filename never moves)
     self.create_text(
       width / 2, height / 2,
-      text=text,
+      text=self.filename_var.get(),
       anchor="center",
       fill="black",
       font=self.text_font  # Bald font (optionally)
     )
+
+    # Draw the speed/ETA right-aligned inside the bar
+    if self.info_var.get():
+      self.create_text(
+        width - 8, height / 2,
+        text=self.info_var.get(),
+        anchor="e",
+        fill="#303030",
+        font=self.info_font,
+        tags=("info",)
+      )
 
 
   #############################################################################
