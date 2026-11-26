@@ -191,6 +191,33 @@ class AudioProcessor:
 
 
   #############################################################################
+  def real_path_key(self, path):
+    """Normalised real path, used to compare paths (case, links, trailing slash)."""
+    return os.path.normcase(os.path.realpath(path))
+
+
+  #############################################################################
+  def validate_dirs(self):
+    """Checks source/destination folders. Shows an error and returns False if invalid."""
+    src_dir = self.src_dir.get().strip()
+    dst_dir = self.dst_dir.get().strip()
+    msg = None
+    if not src_dir:
+      msg = "Please select a source folder."
+    elif not os.path.isdir(self.resolve_path(src_dir)):
+      msg = f"Source folder does not exist: {self.resolve_path(src_dir)}"
+    elif not dst_dir:
+      msg = "Please select a destination folder."
+    elif self.real_path_key(self.resolve_path(src_dir)) == self.real_path_key(self.resolve_path(dst_dir)):
+      msg = "Destination folder must differ from the source folder (source files would be overwritten)."
+    if msg:
+      logging.error(msg)
+      messagebox.showerror("Invalid Folder", msg)
+      return False
+    return True
+
+
+  #############################################################################
   def load_config(self):
     """Loads config from tempo_config.ini. Missing or invalid keys keep their defaults."""
     if not self.config.read(DFLT_CONFIG_FILE):
@@ -629,6 +656,16 @@ class AudioProcessor:
       base, ext = os.path.splitext(dst_file_path)
       final_dst_path = base + ".mp3"
 
+      # Last line of defence: never let ffmpeg overwrite its own input
+      if self.real_path_key(final_dst_path) == self.real_path_key(src_file_path):
+        msg = f"Error processing {relative_path}: output file would overwrite the source file"
+        logging.error(msg)
+        self.status_update_queue.put(msg)
+        progress_bar.set_display_text(f"Error: {relative_path}")
+        progress_bar.set_progress(100)
+        outcome = "error"
+        return
+
       # Add the actual destination file path to the set
       with self.processed_files_set_lock:
         self.processed_dst_files_set.add(final_dst_path)
@@ -734,11 +771,14 @@ class AudioProcessor:
 
     resolved_src_dir = self.resolve_path(src_dir)
     resolved_dst_dir = self.resolve_path(self.dst_dir.get())
+    dst_dir_key = self.real_path_key(resolved_dst_dir)
 
     for root, dirs, files in os.walk(resolved_src_dir):
       # If processing only current folder, clear dirs so os.walk doesn't traverse deeper
       if self.process_current_folder_var.get():
         dirs[:] = []
+      # Destination inside the source tree: do not pick up its outputs as inputs
+      dirs[:] = [d for d in dirs if self.real_path_key(os.path.join(root, d)) != dst_dir_key]
 
       for file in files:
         if file.lower().endswith(AUD_EXT):
@@ -925,6 +965,10 @@ class AudioProcessor:
     success, error_msg = self.check_executables()
     if not success:
       messagebox.showerror("Executable Not Found", error_msg)
+      return
+
+    # Verify source/destination folders (never overwrite the sources)
+    if not self.validate_dirs():
       return
 
     # Safety net: with 0 worker threads finish_processing() would never run

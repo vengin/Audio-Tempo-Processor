@@ -48,6 +48,7 @@ The configuration includes:
 2. **Select Source/Destination Directories**:
    - Both **absolute** and **relative paths** are supported for source and destination directories.
    - Relative paths are resolved starting from the directory where the script itself is located.
+   - The source folder must exist and a destination folder is required; it must differ from the source folder (source files are never overwritten). A destination inside the source folder is excluded from scanning.
 3. Adjust tempo value (0-2, where 1 is normal speed)
 4. Choose number of processing threads (1-DFLT_N_THREADS_MAX)
 5. Select file overwrite behavior:
