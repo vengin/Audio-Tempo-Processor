@@ -2,7 +2,8 @@
 
 Key pieces:
 
-* ``fake_bin``  - a directory with fake ``ffmpeg.exe`` / ``ffprobe.exe`` (see fakes/fake_tool.py).
+* ``fake_bin``  - placeholder ``ffmpeg.exe`` / ``ffprobe.exe``; launching them runs fakes/fake_tool.py
+                  with the Python interpreter (no test executables are ever started).
 * ``make_app``  - factory creating an ``AudioProcessor`` on a hidden Tk root, with the config/log
                   files redirected into ``tmp_path`` and all messageboxes stubbed (recorded in
                   ``env.dialogs``). The real ``tempo_config.ini`` is never touched.
@@ -15,15 +16,13 @@ is a no-op inside the test process. Test logging-setup behaviour in a subprocess
 """
 import configparser
 import hashlib
-import io
 import json
 import logging
 import os
-import shutil
+import subprocess
 import sys
 import threading
 import time
-import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,24 +39,28 @@ import tempo  # noqa: E402
 REAL_CONFIG = APP_DIR / "tempo_config.ini"
 REAL_LOG = APP_DIR / "tempo.log"
 
-# The launcher stub is kept byte-for-byte constant (it only runs the sibling fake_tool.py), so
-# antivirus software only scans the new executable once (the first launch can take a long time).
-_STUB_MAIN = (
-  b"import os, runpy, sys\n"
-  b"exe = os.path.abspath(sys.argv[0])\n"
-  b"runpy.run_path(os.path.join(os.path.dirname(exe), 'fake_tool.py'),"
-  b" init_globals={'LAUNCHER_EXE': exe}, run_name='__main__')\n"
-)
+# NO executables are created or launched for the fake tools. Unsigned test .exe files trigger
+# antivirus prompts (e.g. Norton CyberCapture) on every launch. Instead ``fake_bin`` creates
+# placeholder (non-executable) ffmpeg.exe / ffprobe.exe files, so the app's existence checks pass,
+# and patches subprocess.Popen._execute_child (so it also applies to Popen subclasses and to
+# subprocess.run) to start ``python fakes/fake_tool.py <args>`` with the signed Python interpreter
+# whenever the program is one of those placeholders. Popen.args keeps the original command.
+# TEMPO_FAKE_EXE tells fake_tool.py which tool it emulates.
+_PLACEHOLDER = b"placeholder for the tempo.py test-suite - never executed\n"
+_FAKE_PROGRAMS = {}  # normcased placeholder path -> path of fake_tool.py
 
 
-def _build_launcher_exe():
-  from pip._vendor.distlib.scripts import ScriptMaker
-  launcher = ScriptMaker(None, None)._get_launcher("t")
-  shebang = ('#!"%s"\n' % sys.executable).encode("utf-8")
-  buf = io.BytesIO()
-  with zipfile.ZipFile(buf, "w") as z:
-    z.writestr("__main__.py", _STUB_MAIN)
-  return launcher + shebang + buf.getvalue()
+def _redirect_fake_tools(original):
+  def _execute_child(self, args, executable, preexec_fn, close_fds, pass_fds, cwd, env, *rest):
+    if isinstance(args, (list, tuple)) and args:
+      tool = _FAKE_PROGRAMS.get(os.path.normcase(os.path.abspath(str(args[0]))))
+      if tool is not None:
+        env = dict(os.environ if env is None else env)
+        env["TEMPO_FAKE_EXE"] = str(args[0])
+        args = [sys.executable, tool, *[str(x) for x in args[1:]]]
+        executable = None
+    return original(self, args, executable, preexec_fn, close_fds, pass_fds, cwd, env, *rest)
+  return _execute_child
 
 
 def _file_digest(path):
@@ -74,13 +77,18 @@ def _protect_real_files():
 
 @pytest.fixture(scope="session")
 def fake_bin(tmp_path_factory):
-  """Directory containing fake ffmpeg.exe / ffprobe.exe. Returns path to ffmpeg.exe."""
+  """Directory with placeholder ffmpeg.exe / ffprobe.exe whose launches are redirected to
+  fakes/fake_tool.py (see _redirect_fake_tools). Returns path to ffmpeg.exe."""
   d = tmp_path_factory.mktemp("fakebin")
-  exe = _build_launcher_exe()
+  tool = str(FAKES_DIR / "fake_tool.py")
   for name in ("ffmpeg.exe", "ffprobe.exe"):
-    (d / name).write_bytes(exe)
-  shutil.copy(FAKES_DIR / "fake_tool.py", d / "fake_tool.py")
-  return str(d / "ffmpeg.exe")
+    (d / name).write_bytes(_PLACEHOLDER)
+    _FAKE_PROGRAMS[os.path.normcase(str(d / name))] = tool
+  original = subprocess.Popen._execute_child
+  subprocess.Popen._execute_child = _redirect_fake_tools(original)
+  yield str(d / "ffmpeg.exe")
+  subprocess.Popen._execute_child = original
+  _FAKE_PROGRAMS.clear()
 
 
 def write_config(path, **values):

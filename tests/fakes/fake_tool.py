@@ -1,8 +1,8 @@
 """Fake ffmpeg / ffprobe used by the test-suite.
 
-The test fixtures build two tiny ``.exe`` launchers (``ffmpeg.exe`` and
-``ffprobe.exe``) that run this script.  The tool to emulate is chosen from the
-launcher's file name (``sys.argv[0]``).
+The test fixtures create placeholder ``ffmpeg.exe`` / ``ffprobe.exe`` files and
+redirect their launches to ``python fake_tool.py <args>`` (see conftest._FakeToolPopen).
+The tool to emulate is chosen from the placeholder's file name (TEMPO_FAKE_EXE env var).
 
 "Audio" files used in tests are plain JSON documents describing how the fake
 tools must behave for that file (see ``DEFAULT_SPEC``).  A file that is not
@@ -167,7 +167,7 @@ def ffmpeg(argv):
 
 
 def main():
-    exe = globals().get("LAUNCHER_EXE", sys.argv[0])  # set by the .exe launcher stub
+    exe = os.environ.get("TEMPO_FAKE_EXE") or sys.argv[0]  # set by conftest._FakeToolPopen
     tool = os.path.splitext(os.path.basename(exe))[0].lower()
     argv = sys.argv[1:]
     if tool == "ffprobe":
