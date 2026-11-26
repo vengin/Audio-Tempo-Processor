@@ -154,8 +154,8 @@ class AudioProcessor:
     self.processed_seconds_arr = {}
     self.processed_seconds_arr_lock = threading.Lock()  # Lock for thread-safe access
     self.total_dst_seconds = 0  # Total size of all files
-    self.total_dst_sz = 0
-    self.total_src_sz = 0
+    self.total_dst_sz = 0  # Output size of successfully converted files (compression ratio)
+    self.total_src_sz = 0  # Source size of successfully converted files (compression ratio)
     self.error_files = 0
     self.skipped_files = 0
     self.status_text = None
@@ -164,7 +164,6 @@ class AudioProcessor:
     self.settings = None  # ProcessingSettings of the current run (see snapshot_settings)
     self.processing_complete = False
     self.processed_files_set = set()
-    self.processed_dst_files_set = set()  # Track actual destination file paths
     self.processing_complete_event = threading.Event()
     self.active_processes = []  # Add list to track FFMPEG processes
     self.processes_lock = threading.Lock()  # Add lock for thread-safe access
@@ -619,6 +618,7 @@ class AudioProcessor:
     process = None  # Define process outside try block
     tmp_dst_path = None  # Temporary ffmpeg output, removed unless the conversion succeeded
     outcome = None  # "success", "skipped" or "error"; counted once in finally
+    converted_sz = None  # (source size, output size) of a successful conversion
     try:
       file_data = self.file_info[relative_path]
 
@@ -663,10 +663,6 @@ class AudioProcessor:
         outcome = "error"
         return
 
-      # Add the actual destination file path to the set
-      with self.processed_files_set_lock:
-        self.processed_dst_files_set.add(final_dst_path)
-
       # Get pre-calculated file info
       file_data = self.file_info[relative_path]
       dst_time = file_data["duration"]
@@ -698,6 +694,7 @@ class AudioProcessor:
       return_code = self.monitor_progress(process, progress_bar, dst_time, relative_path)
       if return_code == 0:
         os.replace(tmp_dst_path, final_dst_path)  # Only complete outputs get the final name
+        converted_sz = (os.path.getsize(src_file_path), os.path.getsize(final_dst_path))
         outcome = "success"
       elif not self.is_shutting_down:
         outcome = "error"  # monitor_progress() already reported the failure
@@ -745,6 +742,9 @@ class AudioProcessor:
         self.files_completed_attempt += 1
         if outcome == "success":
           self.successfully_converted_files += 1
+          if converted_sz:
+            self.total_src_sz += converted_sz[0]
+            self.total_dst_sz += converted_sz[1]
         elif outcome == "skipped":
           self.skipped_files += 1
         elif outcome == "error":
@@ -753,28 +753,13 @@ class AudioProcessor:
 
 
   #############################################################################
-  def count_dst_files_sz(self):
-    """Calculate the actual size of output files after processing."""
-    self.total_dst_sz = 0
-    n_files = 0
-
-    # Only count files that were actually processed in this session
-    for dst_file_path in self.processed_dst_files_set:
-      if os.path.exists(dst_file_path):
-        self.total_dst_sz += os.stat(dst_file_path).st_size
-        n_files += 1
-
-
-  #############################################################################
   def queue_audio_files(self):
     """Find, count, queue audio files, and pre-calculate output sizes."""
     settings = self.settings  # Never read Tk variables during the scan
     self.total_files = 0
-    self.total_src_sz = 0
     self.queue = queue.Queue()
     self.file_info = {}  # Dictionary to store file info
     self.processed_files_set.clear()
-    self.processed_dst_files_set.clear()  # Clear processed destination files
     self.total_dst_seconds = 0
 
     last_update_time = time.time()
@@ -801,8 +786,6 @@ class AudioProcessor:
           relative_path = os.path.relpath(full_path, resolved_src_dir)
           self.queue.put((full_path, relative_path))
           self.total_files += 1
-          file_stat = os.stat(full_path)
-          self.total_src_sz += file_stat.st_size
 
           # Resolve the output path now, so two sources never write the same output
           dst_relative_path_base, ext = os.path.splitext(relative_path)
@@ -811,7 +794,6 @@ class AudioProcessor:
           if outcome == "skipped":
             # Counted as skipped in process_file()
             self.file_info[relative_path] = {"duration": 0, "skipped": True, "errored": False}
-            self.total_src_sz -= file_stat.st_size  # Exclude skipped file size from total
           elif outcome == "error":
             # Output collision: reported and counted as error in process_file()
             logging.error(dst_msg)
@@ -1058,6 +1040,8 @@ class AudioProcessor:
     self.processed_files_set.clear()
     with self.processed_seconds_arr_lock:
       self.processed_seconds_arr.clear()  # Per-run progress, drop previous run's seconds
+    self.total_src_sz = 0
+    self.total_dst_sz = 0
 
     # Remove existing progress bars, before creating new ones
     for progress_bar in self.progress_bars:
@@ -1143,8 +1127,7 @@ class AudioProcessor:
     # Add Processing time
     if (processing_time != 0) and (self.skipped_files < self.total_files):
       msg += f" in {processing_time_str}."
-    # Add Compression Ratio
-    self.count_dst_files_sz()
+    # Add Compression Ratio (successfully converted files only)
     if self.total_dst_sz:
       msg += f" Compression ratio {(self.total_src_sz / self.total_dst_sz):.2f}."
 
