@@ -495,12 +495,15 @@ class AudioProcessor:
     stderr_thread.daemon = True
     stderr_thread.start()
 
+    last_msg_line = ""  # Last non-progress stderr line (reported if ffmpeg fails)
     try:
       while True:
         try:
           line = q.get(timeout=GUI_TIMEOUT)
           if line is None:
             break
+          if "time=" not in line and line.strip():
+            last_msg_line = line.strip()
 
           # Example output to parse:
           # size=    2560KiB time=00:07:47.20 bitrate=  44.9kbits/s speed= 226x
@@ -531,13 +534,34 @@ class AudioProcessor:
       logging.exception(f"Error monitoring progress for {relative_path}: {e}")
     finally:
       progress_bar.set_progress(100)
+      # stderr EOF does not mean ffmpeg has exited: wait for its exit code
+      return_code = None
+      while process is not None:
+        try:
+          return_code = process.wait(timeout=GUI_TIMEOUT)
+          break
+        except subprocess.TimeoutExpired:
+          if self.is_shutting_down:
+            break  # Do not block shutdown (kill_active_processes() ends it)
+        except Exception as e:
+          logging.error(f"Error waiting for ffmpeg ({relative_path}): {e}")
+          break
+      failed = return_code != 0 and not self.is_shutting_down
+      if failed:
+        msg = f"Error processing {relative_path}: ffmpeg exited with code {return_code}"
+        if last_msg_line:
+          msg += f": {last_msg_line}"
+        logging.error(msg)
+        self.status_update_queue.put(msg)
       with self.processed_files_lock:
-        if process is not None and process.poll() == 0:
+        if return_code == 0:
           self.successfully_converted_files += 1  # Only for successful conversions
+        elif failed:
+          self.error_files += 1
         self.files_completed_attempt += 1  # Any file that finishes its worker processing path
       self.master.update_idletasks()
       stderr_thread.join()
-    return
+    return return_code
 
 
   #############################################################################
@@ -651,10 +675,10 @@ class AudioProcessor:
         self.active_processes.append(process)
 
       # Monitor and update each audio file processing progress
-      self.monitor_progress(process, progress_bar, dst_time, relative_path)
+      return_code = self.monitor_progress(process, progress_bar, dst_time, relative_path)
 
       # Preserve modification time if enabled and process finished successfully
-      if self.preserve_timestamps.get() and not self.is_shutting_down and process.poll() == 0:
+      if self.preserve_timestamps.get() and not self.is_shutting_down and return_code == 0:
         try:
           original_mtime = os.stat(src_file_path).st_mtime
           # Use current access time of the destination file
