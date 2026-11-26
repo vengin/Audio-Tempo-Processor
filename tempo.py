@@ -361,7 +361,8 @@ class AudioProcessor:
         '-of', 'json',
         src_file_path
       ]
-      rslt = subprocess.run(ffprobe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+      rslt = subprocess.run(ffprobe_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            encoding='utf-8', errors='replace', check=True)
       info = json.loads(rslt.stdout)
       total_seconds = int(float(info['format']['duration']))  # seconds
 
@@ -436,6 +437,7 @@ class AudioProcessor:
     # Cmd example: ffmpeg.exe -i i.mp3 -codec:a libmp3lame -q:a 7 -ar 22050 -filter:a atempo=1.8 -vn -hide_banner -loglevel error -stats o.mp3 -y
     ffmpeg_command = [
       str(self.ffmpeg_path.get()),
+      "-nostdin",  # Never read (interactive commands) from stdin
       "-i", src_file_path,
       "-filter:a", self.build_atempo_filter(self.tempo.get()),  # tempo audio filter
       "-vn",  # Disable video stream
@@ -456,7 +458,7 @@ class AudioProcessor:
         "-ar", "22050"  # sample rate
       ]
       # Insert after "src_file_path" before "-filter:a"
-      ffmpeg_command[3:3] = ffmpeg_compression_params
+      ffmpeg_command[4:4] = ffmpeg_compression_params
 
     logging.debug(f"Process File: FFMPEG command: {' '.join(ffmpeg_command)}")
     return ffmpeg_command
@@ -469,28 +471,17 @@ class AudioProcessor:
 
     def read_stderr(p, q):
       try:
-        # Open stderr in binary mode
+        # stderr is decoded as UTF-8 (errors replaced); CR-terminated progress lines split as lines
         while True:
           line = p.stderr.readline()
           if not line:
             break
-          try:
-            # Always treat as bytes and decode
-            if isinstance(line, bytes):
-              try:
-                line = line.decode('utf-8', errors='replace')
-              except UnicodeDecodeError:
-                line = line.decode('cp1251', errors='replace')
-            q.put(line)
-          except Exception as e:
-            logging.error(f"Error decoding line: {e}")
-            continue
+          q.put(line)
       except Exception as e:
         logging.error(f"Error reading stderr: {e}")
       finally:
         q.put(None)
 
-    # Create process with binary output
     stderr_thread = threading.Thread(target=read_stderr, args=(process, q))
     stderr_thread.daemon = True
     stderr_thread.start()
@@ -662,12 +653,13 @@ class AudioProcessor:
 
       # Generate ffmpeg command with tempo and optional compression
       ffmpeg_command = self.generate_ffmpeg_command(src_file_path, dst_file_path)
-      # Start FFMPEG process in binary mode for each file (n_threads)
+      # Start FFMPEG process for each file (n_threads); only stderr (progress) is read
       process = subprocess.Popen(
         ffmpeg_command,
-        stdout=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        text=True,  # Use binary mode
+        encoding='utf-8', errors='replace',  # Text mode (universal newlines), never fails decoding
         bufsize=1    # Line buffered
       )
       # Add process to active processes list
