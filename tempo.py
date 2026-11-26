@@ -13,6 +13,7 @@ import queue
 import time
 import logging
 import re
+import shutil
 from collections import namedtuple
 
 # Default values for the application
@@ -42,6 +43,19 @@ SHUTDOWN_TIMEOUT = 5.0 # in seconds; total time on_closing() waits for workers t
 ProcessingSettings = namedtuple("ProcessingSettings", (
   "ffmpeg_path", "tempo", "src_dir", "dst_dir", "n_threads", "overwrite_option",
   "use_compression", "process_current_folder_only", "preserve_timestamps"))
+
+
+def ffprobe_path_for(ffmpeg_path):
+  """ffprobe next to ffmpeg, with the same extension ('.exe' on Windows, none elsewhere)."""
+  return os.path.join(os.path.dirname(ffmpeg_path), "ffprobe" + os.path.splitext(ffmpeg_path)[1])
+
+
+def find_ffmpeg_on_path():
+  """Path of an ffmpeg on PATH that has ffprobe next to it, or None."""
+  ffmpeg_path = shutil.which("ffmpeg")
+  if ffmpeg_path and os.path.isfile(ffprobe_path_for(ffmpeg_path)):
+    return os.path.normpath(ffmpeg_path)
+  return None
 
 
 def format_eta(seconds):
@@ -194,6 +208,7 @@ class AudioProcessor:
     self.start_time = None
     self.use_compression = False
     self.settings = None  # ProcessingSettings of the current run (see snapshot_settings)
+    self.ffmpeg_path_note = None  # Set if this run uses an ffmpeg found on PATH
     self.processing_complete = False
     self.processed_files_set = set()
     self.processing_complete_event = threading.Event()
@@ -399,14 +414,21 @@ class AudioProcessor:
 
   #############################################################################
   def check_executables(self):
-    """Verifies that FFMPEG and FFPROBE executables exist."""
-    ffmpeg_path = self.ffmpeg_path.get()
-    if not os.path.exists(ffmpeg_path):
-      return False, f"FFMPEG not found at: {ffmpeg_path}\nPlease check and update the path in the config file."
+    """Verifies that FFMPEG and FFPROBE executables exist. If the configured ffmpeg does not
+    exist, an ffmpeg found on PATH is used instead (and replaces the configured path)."""
+    ffmpeg_path = self.ffmpeg_path.get().strip()
+    if not os.path.isfile(ffmpeg_path):
+      found = find_ffmpeg_on_path()
+      if found is None:
+        return False, (f"FFMPEG not found at: {ffmpeg_path}\nand no ffmpeg (with ffprobe next to it) found on PATH."
+                       "\nPlease check and update the path in the config file.")
+      logging.info(f"FFMPEG not found at: {ffmpeg_path}; using {found} (found on PATH)")
+      self.ffmpeg_path.set(found)
+      ffmpeg_path = found
 
-    ffprobe_path = os.path.join(os.path.dirname(ffmpeg_path), "ffprobe.exe")
+    ffprobe_path = ffprobe_path_for(ffmpeg_path)
     if not os.path.exists(ffprobe_path):
-      return False, f"FFPROBE not found at: {ffprobe_path}\nIt should be in the same folder as ffmpeg.exe."
+      return False, f"FFPROBE not found at: {ffprobe_path}\nIt should be in the same folder as ffmpeg."
 
     return True, ""
 
@@ -416,7 +438,7 @@ class AudioProcessor:
     """Gets audio file metadata (Duration) using FFPROBE."""
     try:
       # Derive ffprobe_path from ffmpeg_path
-      ffprobe_path = os.path.join(os.path.dirname(ffmpeg_path), "ffprobe.exe")
+      ffprobe_path = ffprobe_path_for(ffmpeg_path)
       if not os.path.exists(ffprobe_path):
         logging.error(f"FFPROBE not found at: {ffprobe_path}")
         return None, False
@@ -938,6 +960,8 @@ class AudioProcessor:
     self.total_progress.set_progress(0)
 
     self.start_time = time.time()
+    if self.ffmpeg_path_note:
+      self.update_status(self.ffmpeg_path_note)
     msg = "Starting processing..."
     self.update_status(msg)
     logging.info(msg)
@@ -1055,7 +1079,8 @@ class AudioProcessor:
     if not self.validate_tempo():
       return
 
-    # Verify FFMPEG/FFPROBE paths
+    # Verify FFMPEG/FFPROBE paths (may replace a missing ffmpeg with one found on PATH)
+    configured_ffmpeg_path = self.ffmpeg_path.get()
     success, error_msg = self.check_executables()
     if not success:
       messagebox.showerror("Executable Not Found", error_msg)
@@ -1075,6 +1100,10 @@ class AudioProcessor:
     self.status_text.config(state=tk.NORMAL)
     self.status_text.delete(1.0, tk.END)
     self.status_text.config(state=tk.DISABLED)
+    # Shown with "Starting processing..." (the scan replaces the status text)
+    self.ffmpeg_path_note = None
+    if self.ffmpeg_path.get() != configured_ffmpeg_path:
+      self.ffmpeg_path_note = f"FFMPEG not found at: {configured_ffmpeg_path}; using {self.ffmpeg_path.get()} (found on PATH)"
 
     self.processing_complete = False
     self.active_threads = 0
