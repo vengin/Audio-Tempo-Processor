@@ -544,12 +544,6 @@ class AudioProcessor:
           msg += f": {last_msg_line}"
         logging.error(msg)
         self.status_update_queue.put(msg)
-      with self.processed_files_lock:
-        if return_code == 0:
-          self.successfully_converted_files += 1  # Only for successful conversions
-        elif failed:
-          self.error_files += 1
-        self.files_completed_attempt += 1  # Any file that finishes its worker processing path
       self.master.update_idletasks()
       stderr_thread.join()
     return return_code
@@ -609,6 +603,7 @@ class AudioProcessor:
         return  # Skip if already processed
       self.processed_files_set.add(relative_path)
     process = None  # Define process outside try block
+    outcome = None  # "success", "skipped" or "error"; counted once in finally
     try:
       file_data = self.file_info[relative_path]
 
@@ -616,19 +611,14 @@ class AudioProcessor:
       if file_data["errored"]:
         progress_bar.set_display_text(f"Error: {relative_path}")
         progress_bar.set_progress(100)
-        with self.processed_files_lock:
-          self.files_completed_attempt += 1 # Count as completed attempt (unsuccessfully)
-          self.error_files += 1 # Increment error count under lock
-        self.update_total_progress() # Update total progress immediately for errored files
+        outcome = "error"
         return  # Do not process errored files
 
       # Check if file should be skipped
       if file_data["skipped"]:
         progress_bar.set_display_text(f"Skipping: {relative_path}") # More explicit message
         progress_bar.set_progress(100)
-        with self.processed_files_lock:
-          self.files_completed_attempt += 1 # Count as completed attempt (skipped)
-        self.update_total_progress() # Update total progress immediately for skipped files
+        outcome = "skipped"
         return  # Do not process skipped files
 
       resolved_dst_dir = self.resolve_path(self.dst_dir.get())
@@ -668,6 +658,10 @@ class AudioProcessor:
 
       # Monitor and update each audio file processing progress
       return_code = self.monitor_progress(process, progress_bar, dst_time, relative_path)
+      if return_code == 0:
+        outcome = "success"
+      elif not self.is_shutting_down:
+        outcome = "error"  # monitor_progress() already reported the failure
 
       # Preserve modification time if enabled and process finished successfully
       if self.preserve_timestamps.get() and not self.is_shutting_down and return_code == 0:
@@ -691,9 +685,7 @@ class AudioProcessor:
       msg = f"Error processing {relative_path}: {e}"
       logging.exception(msg)
       self.status_update_queue.put(msg)
-      with self.processed_files_lock:
-        self.error_files += 1
-        self.files_completed_attempt += 1 # Count as completed attempt (with error)
+      outcome = "error"  # Also if the failure happened after a successful conversion
       # Do not re-raise: one bad file must not stop the worker
     finally:
       # Ensure process is removed from active processes even if error occurs
@@ -701,6 +693,15 @@ class AudioProcessor:
         #if process and process in self.active_processes:
         if process in self.active_processes:
           self.active_processes.remove(process)
+      # Count each file exactly once (interrupted by shutdown: completed, but no outcome)
+      with self.processed_files_lock:
+        self.files_completed_attempt += 1
+        if outcome == "success":
+          self.successfully_converted_files += 1
+        elif outcome == "skipped":
+          self.skipped_files += 1
+        elif outcome == "error":
+          self.error_files += 1
       if not self.is_shutting_down:
         self.update_total_progress() # Update total progress after each file
 
@@ -754,7 +755,7 @@ class AudioProcessor:
           dst_relative_path_base, ext = os.path.splitext(relative_path)
           dst_file_path = os.path.join(resolved_dst_dir, dst_relative_path_base + '.mp3')
           if os.path.exists(dst_file_path) and overwrite_option == "Skip existing files":
-            self.skipped_files += 1
+            # Counted as skipped in process_file()
             self.file_info[relative_path] = {"duration": 0, "skipped": True, "errored": False}
             self.total_src_sz -= file_stat.st_size  # Exclude skipped file size from total
           else:
@@ -771,7 +772,7 @@ class AudioProcessor:
               msg=f"Could not get audio file metadata for {full_path}. Marking as errored."
               logging.error(msg)
               self.status_update_queue.put(msg)
-              # self.error_files will be incremented in process_file if this file is picked up for processing
+              # Counted as error in process_file()
               self.file_info[relative_path] = {"duration": 0, "skipped": False, "errored": True}
 
           # Update the status_text every second, replacing text (instead of adding new lines)

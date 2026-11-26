@@ -15,6 +15,7 @@ NOTE: pytest's logging plugin installs handlers on the root logger, so ``logging
 is a no-op inside the test process. Test logging-setup behaviour in a subprocess.
 """
 import configparser
+import gc
 import hashlib
 import json
 import logging
@@ -168,6 +169,9 @@ def make_app(tmp_path, monkeypatch, fake_bin):
   config=dict  -> default test config updated with these values (a value of None removes the key)
   config=False -> do not write any config file (first-run scenario)
   """
+  # Collect earlier tests' Tk objects now, on the main thread: if the GC finalised their Tk
+  # Variables later on a worker/reader thread, that thread could block forever in Tk.
+  gc.collect()
   cfg_path = tmp_path / "tempo_config.ini"
   log_path = tmp_path / "tempo.log"
   src = tmp_path / "src"
