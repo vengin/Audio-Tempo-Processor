@@ -82,7 +82,8 @@ The FFMPEG command used for **tempo (without compression)** is the following:
     "-i", src_file_path,  # input file
     "-filter:a", self.build_atempo_filter(self.tempo.get()),  # tempo audio filter
     "-vn",  # Disable video stream
-    dst_file_path,  # output file
+    "-f", "mp3",  # Explicit format (the temporary output name does not end with .mp3)
+    dst_file_path + ".part",  # temporary output file
     "-y",  # Force overwrite output file
     # To minimize FFmpeg’s output and only show the line with progress updates
     "-hide_banner",
@@ -90,6 +91,8 @@ The FFMPEG command used for **tempo (without compression)** is the following:
     "-stats",
   ]
   ```
+ffmpeg writes into a temporary `<name>.mp3.part` file in the destination folder, which is renamed to `<name>.mp3` only when ffmpeg succeeds (exit code 0). A failed or interrupted conversion leaves no partial `.mp3` behind, so "Skip existing files" never skips it on the next run.
+
 FFmpeg's `atempo` filter only accepts factors between 0.5 and 2.0, so tempos below 0.5 are built as a chain of `atempo` filters whose product is the requested tempo (e.g. 0.3 -> `atempo=0.5,atempo=0.6`).
 
 When **Compression** is enabled, additional parameters are added:

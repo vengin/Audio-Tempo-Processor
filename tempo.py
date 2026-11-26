@@ -25,6 +25,7 @@ DFLT_N_THREADS_MAX = 16
 DFLT_CONFIG_FILE = os.path.join(SCRIPT_DIR, "tempo_config.ini")
 DFLT_LOG_FILE = os.path.join(SCRIPT_DIR, "tempo.log")
 AUD_EXT = ('.mp3', '.m4a', '.m4b', '.wav', '.ogg', '.flac', '.ac3')
+TMP_EXT = '.part'  # ffmpeg writes '<name>.mp3.part'; renamed to '<name>.mp3' on success
 OVERWRITE_OPTIONS = ("Skip existing files", "Overwrite existing files", "Rename existing files")
 DFLT_OVERWRITE_OPTION = "Skip existing files"  # Skip by default
 DFLT_USE_COMPRESSION_OPTION = False  # No compression by default
@@ -445,7 +446,7 @@ class AudioProcessor:
     src_file_path = str(src_file_path)
     # Any audio file will be converted to mp3, since we are using libmp3lame codec
     base, ext = os.path.splitext(str(dst_file_path))
-    dst_file_path = base + ".mp3"
+    dst_file_path = base + ".mp3" + TMP_EXT  # Temporary file; process_file() renames it on success
 
     # Cmd example: ffmpeg.exe -i i.mp3 -codec:a libmp3lame -q:a 7 -ar 22050 -filter:a atempo=1.8 -vn -hide_banner -loglevel error -stats o.mp3 -y
     ffmpeg_command = [
@@ -455,6 +456,7 @@ class AudioProcessor:
       "-filter:a", self.build_atempo_filter(self.tempo.get()),  # tempo audio filter
       "-vn",  # Disable video stream
 #      "-b:a", f"{bit_rate}k",  # Fixed Bit-Rate
+      "-f", "mp3",  # Explicit format: the temporary file name does not end with .mp3
       dst_file_path,
       "-y",  # Force overwrite output file
       # To minimize FFmpeg’s output and only show the line with progress updates
@@ -616,6 +618,7 @@ class AudioProcessor:
         return  # Skip if already processed
       self.processed_files_set.add(relative_path)
     process = None  # Define process outside try block
+    tmp_dst_path = None  # Temporary ffmpeg output, removed unless the conversion succeeded
     outcome = None  # "success", "skipped" or "error"; counted once in finally
     try:
       file_data = self.file_info[relative_path]
@@ -653,6 +656,7 @@ class AudioProcessor:
       # Ensure the destination path has .mp3 extension (as per generate_ffmpeg_command)
       base, ext = os.path.splitext(dst_file_path)
       final_dst_path = base + ".mp3"
+      tmp_dst_path = final_dst_path + TMP_EXT  # ffmpeg output (see generate_ffmpeg_command)
 
       # Last line of defence: never let ffmpeg overwrite its own input
       if self.real_path_key(final_dst_path) == self.real_path_key(src_file_path):
@@ -693,6 +697,7 @@ class AudioProcessor:
       # Monitor and update each audio file processing progress
       return_code = self.monitor_progress(process, progress_bar, dst_time, relative_path)
       if return_code == 0:
+        os.replace(tmp_dst_path, final_dst_path)  # Only complete outputs get the final name
         outcome = "success"
       elif not self.is_shutting_down:
         outcome = "error"  # monitor_progress() already reported the failure
@@ -727,6 +732,16 @@ class AudioProcessor:
         #if process and process in self.active_processes:
         if process in self.active_processes:
           self.active_processes.remove(process)
+      # Failed, killed or interrupted: never leave a partial temporary output behind
+      if outcome != "success" and tmp_dst_path is not None:
+        try:
+          if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+          if os.path.exists(tmp_dst_path):
+            os.remove(tmp_dst_path)
+        except Exception as e:
+          logging.warning(f"Failed to remove temporary file {tmp_dst_path}: {e}")
       # Count each file exactly once (interrupted by shutdown: completed, but no outcome)
       with self.processed_files_lock:
         self.files_completed_attempt += 1
