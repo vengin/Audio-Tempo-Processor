@@ -27,6 +27,7 @@ DEFAULT_SPEC = {
     "duration": 4.0,        # seconds reported by ffprobe
     "probe_fail": False,    # ffprobe exits with code 1
     "probe_duration": None, # raw string reported as duration (e.g. "N/A"); overrides "duration"
+    "probe_delay": 0,       # seconds ffprobe sleeps before reporting (to test slow scans)
     "exit_code": 0,         # ffmpeg exit code
     "steps": 4,             # number of progress ("time=") lines ffmpeg prints
     "step_delay": 0.01,     # delay (seconds) between progress lines
@@ -96,6 +97,8 @@ def ffprobe(argv):
     if spec is None:
         write_err(f"{src}: Invalid data found when processing input\n")
         return 1
+    if spec["probe_delay"]:
+        time.sleep(float(spec["probe_delay"]))
     if spec["probe_fail"]:
         write_err(f"{src}: fake probe failure\n")
         return 1

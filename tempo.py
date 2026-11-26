@@ -178,6 +178,8 @@ class AudioProcessor:
     self.gui_queue = queue.Queue()
     self.gui_pump_id = None  # after() id of the scheduled process_gui_queue() call
     self.threads = []
+    self.scan_thread = None  # Background thread scanning the source files (see scan_files)
+    self.scanning = False  # True from start_processing() until the main thread handled "scan_done"
 
     # Bind the save_config method to the window close event.
     self.master.protocol("WM_DELETE_WINDOW", self.on_closing)
@@ -792,6 +794,8 @@ class AudioProcessor:
       dirs[:] = [d for d in dirs if self.real_path_key(os.path.join(root, d)) != dst_dir_key]
 
       for file in sorted(files):
+        if self.is_shutting_down:
+          return  # Closing: stop scanning (no worker is started)
         if file.lower().endswith(AUD_EXT):
           full_path = os.path.join(root, file)
           relative_path = os.path.relpath(full_path, resolved_src_dir)
@@ -828,9 +832,8 @@ class AudioProcessor:
             else:
               msg=f"Could not get audio file metadata for {full_path}. Marking as errored."
               logging.error(msg)
-              self.post_status(msg)
-              # Counted as error in process_file()
-              self.file_info[relative_path] = {"duration": 0, "skipped": False, "errored": True}
+              # Reported and counted as error in process_file() (scan status lines get replaced)
+              self.file_info[relative_path] = {"duration": 0, "skipped": False, "errored": True, "error_msg": msg}
 
           # Update the status_text every second, replacing text (instead of adding new lines)
           current_time = time.time()
@@ -840,9 +843,8 @@ class AudioProcessor:
               msg += f"{self.total_dst_seconds / (3600):.2f} Hours"
             else:
               msg += f"{self.total_dst_seconds / (60):.2f} Minutes"
-            self.update_status(msg, replace=True)
+            self.post_status(msg, replace=True)
 #            logging.info(msg)
-            self.master.update_idletasks()
             last_update_time = current_time
 
     logging.debug(f"total_dst_seconds={self.total_dst_seconds}")
@@ -852,8 +854,68 @@ class AudioProcessor:
     else:
       msg += f"{self.total_dst_seconds / (60):.2f} Minutes"
 
-    self.update_status(msg, replace=True)
+    self.post_status(msg, replace=True)
     logging.info(msg)
+
+
+  #############################################################################
+  def scan_files(self):
+    """Scan thread: runs queue_audio_files(), then lets the main thread start the workers."""
+    ok = False
+    try:
+      self.queue_audio_files()
+      ok = True
+    except Exception as e:
+      msg = f"Error scanning source files: {e}"
+      logging.exception(msg)
+      self.post_status(msg)
+    finally:
+      self.gui_queue.put(("scan_done", ok))  # Last event of the scan
+
+
+  #############################################################################
+  def on_scan_done(self, ok):
+    """Main thread: creates the progress bars and starts the workers after the scan.
+    Returns False if there is nothing to process (processing already finished)."""
+    self.scanning = False
+    # Check, if there are no audio files to process (or the scan failed)
+    if not ok or self.total_files == 0:
+      self.finish_processing(False)
+      return False
+
+    # Create progress bars dynamically
+    n_progress_bars = min(self.total_files, self.settings.n_threads)
+    self.progress_bars = []
+    self.progress_bars_idx = []
+    for i in range(n_progress_bars):
+      # Create index label
+      idx_label = ttk.Label(self.master, text=f"{i+1}")
+      idx_label.grid(row=9+i, column=0, sticky=tk.E, padx=5)
+      self.progress_bars_idx.append(idx_label)
+
+      # Create progress bar
+      progress_bar = CustomProgressBar(self.master, width=1202, height=20)
+      progress_bar.grid(row=9 + i, column=1)
+      self.progress_bars.append(progress_bar)
+
+    # Create overall (total) progress bar
+    ttk.Label(self.master, text="Overall progress:").grid(row=8, column=0, sticky=tk.W, padx=5)
+    self.total_progress = CustomProgressBar(self.master, use_bold_font=True, width=1202, height=25)
+    self.total_progress.grid(row=8, column=1, pady=10)  # Place it above progress bars for processed files
+    self.total_progress.set_progress(0)
+    self.total_progress.set_display_text("0%  0/0")
+
+    for progress_bar in self.progress_bars:
+      progress_bar.set_progress(0)
+    self.total_progress.set_display_text("0%  0/0")
+    self.total_progress.set_progress(0)
+
+    self.start_time = time.time()
+    msg = "Starting processing..."
+    self.update_status(msg)
+    logging.info(msg)
+    self.start_process_files_threads()
+    return True
 
 
   #############################################################################
@@ -926,6 +988,13 @@ class AudioProcessor:
     # Kill all FFMPEG processes first
     self.kill_active_processes()
 
+    # The scan stops between files once is_shutting_down is set (bounded wait)
+    deadline = time.monotonic() + SHUTDOWN_TIMEOUT
+    if self.scan_thread is not None:
+      self.scan_thread.join(timeout=SHUTDOWN_TIMEOUT)
+      if self.scan_thread.is_alive():
+        logging.warning("Scan thread failed to stop gracefully")
+
     # Clear the file processing queue and signal threads to stop
     queue_items = 0
 
@@ -944,7 +1013,6 @@ class AudioProcessor:
 
     # Wait (bounded in total) for workers to finish their cleanup (temporary outputs);
     # workers never touch Tk, so the widgets can be destroyed afterwards
-    deadline = time.monotonic() + SHUTDOWN_TIMEOUT
     for thread in self.threads:
       thread.join(timeout=max(0, deadline - time.monotonic()))
       if thread.is_alive():
@@ -1003,47 +1071,15 @@ class AudioProcessor:
       label.destroy()
     self.progress_bars_idx.clear()
 
-    # Find, count and queue for processing all audio files
-    self.queue_audio_files()
-    # Check, if there are no audio files to process
-    if self.total_files == 0:
-      self.finish_processing(False)
-      return
-
-    # Create progress bars dynamically
-    n_progress_bars = min(self.total_files, self.settings.n_threads)
-    self.progress_bars = []
-    self.progress_bars_idx = []
-    for i in range(n_progress_bars):
-      # Create index label
-      idx_label = ttk.Label(self.master, text=f"{i+1}")
-      idx_label.grid(row=9+i, column=0, sticky=tk.E, padx=5)
-      self.progress_bars_idx.append(idx_label)
-
-      # Create progress bar
-      progress_bar = CustomProgressBar(self.master, width=1202, height=20)
-      progress_bar.grid(row=9 + i, column=1)
-      self.progress_bars.append(progress_bar)
-
-    # Create overall (total) progress bar
-    ttk.Label(self.master, text="Overall progress:").grid(row=8, column=0, sticky=tk.W, padx=5)
-    self.total_progress = CustomProgressBar(self.master, use_bold_font=True, width=1202, height=25)
-    self.total_progress.grid(row=8, column=1, pady=10)  # Place it above progress bars for processed files
-    self.total_progress.set_progress(0)
-    self.total_progress.set_display_text("0%  0/0")
-
+    # Disabled at once: the scan below may take a while
     self.run_button.config(state=tk.DISABLED)
-    for progress_bar in self.progress_bars:
-      progress_bar.set_progress(0)
-    self.total_progress.set_display_text("0%  0/0")
-    self.total_progress.set_progress(0)
+    self.update_status("Scanning source files...")
 
-    self.start_time = time.time()
-    msg = "Starting processing..."
-    self.update_status(msg)
-    self.master.update_idletasks()
-    logging.info(msg)
-    self.start_process_files_threads()
+    # Find, count and queue all audio files in a background thread (ffprobe per file), so the
+    # GUI stays responsive; on_scan_done() starts the workers on the main thread
+    self.scanning = True
+    self.scan_thread = threading.Thread(target=self.scan_files, name="Scan", daemon=True)
+    self.scan_thread.start()
     self.start_gui_pump()
 
 
@@ -1174,9 +1210,9 @@ class AudioProcessor:
 
 
   #############################################################################
-  def post_status(self, message):
+  def post_status(self, message, replace=False):
     """Queues a status message (any thread); process_gui_queue() shows it."""
-    self.gui_queue.put(("status", message))
+    self.gui_queue.put(("status", message, replace))
 
 
   #############################################################################
@@ -1222,7 +1258,7 @@ class AudioProcessor:
           break
         kind = event[0]
         if kind == "status":
-          self.update_status(event[1])
+          self.update_status(event[1], replace=event[2])
         elif kind == "progress":
           event[1].set_progress(event[2])
         elif kind == "text":
@@ -1232,7 +1268,11 @@ class AudioProcessor:
         elif kind == "worker_done":
           self.active_threads -= 1
           all_done = self.active_threads <= 0  # Events are FIFO: every earlier event was applied
-      self.update_total_progress(force=file_done)
+        elif kind == "scan_done":
+          if not self.on_scan_done(event[1]):
+            return  # Nothing to process: finish_processing() already ran
+      if not self.scanning:  # No total progress bar/totals while scanning
+        self.update_total_progress(force=file_done)
       if all_done:
         self.finish_processing()
         return  # Nothing left to pump for this run

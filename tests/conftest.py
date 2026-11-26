@@ -119,10 +119,14 @@ def run_processing(app, timeout=30.0, settle=0.15):
   deadline = time.monotonic() + timeout
 
   def finished():
-    return app.processing_complete and not any(t.is_alive() for t in state["threads"])
+    scan_thread = getattr(app, "scan_thread", None)
+    return (app.processing_complete and not any(t.is_alive() for t in state["threads"])
+            and not (scan_thread is not None and scan_thread.is_alive()))
 
   def poll():
     now = time.monotonic()
+    # Workers start once the (background) scan finished, after start_processing() returned
+    state["threads"] = list({*state["threads"], *getattr(app, "threads", [])})
     if state["done_at"] is None and finished():
       state["done_at"] = now
     if state["done_at"] is not None and now - state["done_at"] >= settle:
