@@ -173,14 +173,14 @@ def test_output_equal_to_input_is_never_converted(make_app, monkeypatch):
   env = make_app({"n_threads": 1, "overwrite_option": "Overwrite existing files"})
   a = env.audio("a.mp3")
   env.audio("b.mp3")
-  original = env.app.handle_overwrite
+  original = env.app.resolve_dst_path
 
-  def handle_overwrite(dst_file_path, relative_path):
+  def resolve_dst_path(dst_file_path, relative_path, *args):
     if relative_path == "a.mp3":
-      return str(a)  # output path resolves to the input file
-    return original(dst_file_path, relative_path)
+      return str(a), "process", "Overwriting: a.mp3"  # output path resolves to the input file
+    return original(dst_file_path, relative_path, *args)
 
-  monkeypatch.setattr(env.app, "handle_overwrite", handle_overwrite)
+  monkeypatch.setattr(env.app, "resolve_dst_path", resolve_dst_path)
   before = a.read_bytes()
 
   env.run()

@@ -403,38 +403,27 @@ class AudioProcessor:
 
 
   #############################################################################
-  def handle_overwrite(self, dst_file_path, relative_path):
-    """Handles overwrite logic based on user selection.
-    dst_file_path is the .mp3 output path; returns the path to write or None to skip."""
-    msg = ""
-    overwrite_option = self.overwrite_options.get()
-    if os.path.exists(dst_file_path):
-      if overwrite_option == "Overwrite existing files":  # Overwrite existing
-        msg = f"Overwriting: {relative_path}"
-        self.status_update_queue.put(msg)  # Use queue for status updates
-        logging.debug(msg)
-        return dst_file_path
-      elif overwrite_option == "Rename existing files":  # Rename instead of overwriting
-        # Probe candidates with the .mp3 output extension (not the source extension)
-        base, ext = os.path.splitext(dst_file_path)
-        i = 1
-        while os.path.exists(f"{base}({i}){ext}"):
-          i += 1
-        dst_file_path = f"{base}({i}){ext}"
-        msg = f"Renaming: {relative_path} to {os.path.basename(dst_file_path)}"
-        self.status_update_queue.put(msg)  # Use queue for status updates
-        logging.debug(msg)
-        return dst_file_path
-      else:  # Skip processing ("Skip existing files" or unknown option)
-        msg = f"Skipping: {relative_path}"
-        self.status_update_queue.put(msg)  # Use queue for status updates
-        logging.debug(msg)
-        return None  # Skip processing this file
-    else:  # Normal output (no overwrite)
-      msg = f"Processing: {relative_path}"
-      self.status_update_queue.put(msg)  # Use queue for status updates
-      logging.debug(msg)
-      return dst_file_path
+  def resolve_dst_path(self, dst_file_path, relative_path, overwrite_option, claimed):
+    """Resolves the .mp3 output path of a source at scan time (single-threaded, in scan order).
+    claimed maps real_path_key(output) -> relative path of the source writing it in this run.
+    Returns (dst_file_path, outcome, msg); outcome is "process", "skipped" or "error"."""
+    other = claimed.get(self.real_path_key(dst_file_path))  # Source already writing this output
+    if other is None and not os.path.exists(dst_file_path):  # Normal output (no overwrite)
+      return dst_file_path, "process", f"Processing: {relative_path}"
+    if overwrite_option == "Rename existing files":  # Rename instead of overwriting
+      # Next name free both on disk and among the outputs claimed in this run
+      base, ext = os.path.splitext(dst_file_path)
+      i = 1
+      while os.path.exists(f"{base}({i}){ext}") or self.real_path_key(f"{base}({i}){ext}") in claimed:
+        i += 1
+      dst_file_path = f"{base}({i}){ext}"
+      return dst_file_path, "process", f"Renaming: {relative_path} to {os.path.basename(dst_file_path)}"
+    if other is not None:  # Two sources map to the same output: convert only the first one
+      return None, "error", (f"Error processing {relative_path}: output {os.path.basename(dst_file_path)}"
+                             f" is already written from {other}")
+    if overwrite_option == "Overwrite existing files":  # Overwrite existing
+      return dst_file_path, "process", f"Overwriting: {relative_path}"
+    return None, "skipped", f"Skipping: {relative_path}"  # "Skip existing files" or unknown option
 
 
   #############################################################################
@@ -633,6 +622,8 @@ class AudioProcessor:
 
       # Check if file was errored during metadata gathering
       if file_data["errored"]:
+        if file_data.get("error_msg"):
+          self.status_update_queue.put(file_data["error_msg"])
         progress_bar.set_display_text(f"Error: {relative_path}")
         progress_bar.set_progress(100)
         outcome = "error"
@@ -645,14 +636,18 @@ class AudioProcessor:
         outcome = "skipped"
         return  # Do not process skipped files
 
-      resolved_dst_dir = self.resolve_path(self.dst_dir.get())
-      dst_file_path = os.path.join(resolved_dst_dir, os.path.splitext(relative_path)[0] + ".mp3")
-      dst_file_path = self.handle_overwrite(dst_file_path, relative_path)
-      if dst_file_path is None:  # Output appeared after the scan (Skip)
-        progress_bar.set_display_text(f"Skipping: {relative_path}")
+      # Destination was resolved at scan time (no destination decisions in worker threads)
+      dst_file_path = file_data["dst"]
+      if not file_data["replace_existing"] and os.path.exists(dst_file_path):  # Appeared after the scan
+        msg = f"Skipping: {relative_path}"
+        self.status_update_queue.put(msg)
+        logging.debug(msg)
+        progress_bar.set_display_text(msg)
         progress_bar.set_progress(100)
         outcome = "skipped"
         return
+      self.status_update_queue.put(file_data["msg"])
+      logging.debug(file_data["msg"])
       os.makedirs(os.path.dirname(dst_file_path), exist_ok=True)
 
       # Ensure the destination path has .mp3 extension (as per generate_ffmpeg_command)
@@ -775,15 +770,18 @@ class AudioProcessor:
     resolved_src_dir = self.resolve_path(src_dir)
     resolved_dst_dir = self.resolve_path(self.dst_dir.get())
     dst_dir_key = self.real_path_key(resolved_dst_dir)
+    overwrite_option = self.overwrite_options.get()
+    claimed = {}  # real_path_key(output) -> relative path of the source writing it in this run
 
     for root, dirs, files in os.walk(resolved_src_dir):
+      dirs.sort()  # Deterministic order: the first source claims a shared output
       # If processing only current folder, clear dirs so os.walk doesn't traverse deeper
       if self.process_current_folder_var.get():
         dirs[:] = []
       # Destination inside the source tree: do not pick up its outputs as inputs
       dirs[:] = [d for d in dirs if self.real_path_key(os.path.join(root, d)) != dst_dir_key]
 
-      for file in files:
+      for file in sorted(files):
         if file.lower().endswith(AUD_EXT):
           full_path = os.path.join(root, file)
           relative_path = os.path.relpath(full_path, resolved_src_dir)
@@ -792,20 +790,27 @@ class AudioProcessor:
           file_stat = os.stat(full_path)
           self.total_src_sz += file_stat.st_size
 
-          # Skip existing files
-          overwrite_option = self.overwrite_options.get()
+          # Resolve the output path now, so two sources never write the same output
           dst_relative_path_base, ext = os.path.splitext(relative_path)
           dst_file_path = os.path.join(resolved_dst_dir, dst_relative_path_base + '.mp3')
-          if os.path.exists(dst_file_path) and overwrite_option == "Skip existing files":
+          dst_file_path, outcome, dst_msg = self.resolve_dst_path(dst_file_path, relative_path, overwrite_option, claimed)
+          if outcome == "skipped":
             # Counted as skipped in process_file()
             self.file_info[relative_path] = {"duration": 0, "skipped": True, "errored": False}
             self.total_src_sz -= file_stat.st_size  # Exclude skipped file size from total
+          elif outcome == "error":
+            # Output collision: reported and counted as error in process_file()
+            logging.error(dst_msg)
+            self.file_info[relative_path] = {"duration": 0, "skipped": False, "errored": True, "error_msg": dst_msg}
           else:
+            claimed[self.real_path_key(dst_file_path)] = relative_path
             # Get audio file metadata and calculate size
             duration, success = self.get_metadata_info(self.ffmpeg_path.get(), full_path)
             if success:
               duration_tempo = duration/self.tempo.get()
-              self.file_info[relative_path] = {"duration": duration_tempo, "skipped": False, "errored": False}
+              self.file_info[relative_path] = {"duration": duration_tempo, "skipped": False, "errored": False,
+                "dst": dst_file_path, "msg": dst_msg,
+                "replace_existing": overwrite_option == "Overwrite existing files"}
               # logging.debug(f"{relative_path}: dst_est_sz_kbt={dst_est_sz_kbt}")
               dst_seconds = int(duration_tempo)
               self.total_dst_seconds += dst_seconds
