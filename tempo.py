@@ -14,6 +14,7 @@ import time
 import logging
 import re
 import shutil
+import tempfile
 from collections import namedtuple
 
 # Default values for the application
@@ -56,6 +57,36 @@ def find_ffmpeg_on_path():
   if ffmpeg_path and os.path.isfile(ffprobe_path_for(ffmpeg_path)):
     return os.path.normpath(ffmpeg_path)
   return None
+
+
+def ffmeta_escape(text):
+  """Escapes the special characters of the FFMETADATA format."""
+  for ch in ("\\", "=", ";", "#", "\n"):
+    text = text.replace(ch, "\\" + ch)
+  return text
+
+
+def parse_chapters(ffprobe_chapters):
+  """ffprobe's "chapters" JSON list -> [(start_seconds, end_seconds, title or None)]."""
+  chapters = []
+  for ch in ffprobe_chapters:
+    chapters.append((float(ch["start_time"]), float(ch["end_time"]), (ch.get("tags") or {}).get("title")))
+  return chapters
+
+
+def write_scaled_chapters(chapters, tempo):
+  """Writes the chapters, with their times divided by tempo, to a temporary FFMETADATA file and
+  returns its path. ffmpeg's atempo filter does not adjust chapter times: without this they would
+  keep the source times and point past the end of the sped-up audio. The caller removes the file."""
+  lines = [";FFMETADATA1"]
+  for start, end, title in chapters:
+    lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={round(start / tempo * 1000)}", f"END={round(end / tempo * 1000)}"]
+    if title:
+      lines.append(f"title={ffmeta_escape(title)}")
+  fd, path = tempfile.mkstemp(prefix="tempo_chapters_", suffix=".ffmeta.txt")
+  with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+  return path
 
 
 def format_eta(seconds):
@@ -440,17 +471,19 @@ class AudioProcessor:
 
   #############################################################################
   def get_metadata_info(self, ffmpeg_path, src_file_path):
-    """Gets audio file metadata (Duration) using FFPROBE."""
+    """Gets audio file metadata using FFPROBE. Returns (duration in seconds, success, chapters);
+    chapters is a list of (start_seconds, end_seconds, title or None), see parse_chapters()."""
     try:
       # Derive ffprobe_path from ffmpeg_path
       ffprobe_path = ffprobe_path_for(ffmpeg_path)
       if not os.path.exists(ffprobe_path):
         logging.error(f"FFPROBE not found at: {ffprobe_path}")
-        return None, False
+        return None, False, []
 
       ffprobe_cmd = [
         ffprobe_path, '-v', 'error',
         '-show_entries', 'format=duration',
+        '-show_chapters',
         '-of', 'json',
         src_file_path
       ]
@@ -458,15 +491,20 @@ class AudioProcessor:
                             encoding='utf-8', errors='replace', check=True)
       info = json.loads(rslt.stdout)
       total_seconds = int(float(info['format']['duration']))  # seconds
+      try:
+        chapters = parse_chapters(info.get('chapters') or [])
+      except (KeyError, TypeError, ValueError) as e:  # Unusable chapters must not fail the file
+        logging.warning(f"Ignoring unreadable chapters of {src_file_path}: {e}")
+        chapters = []
 
     except subprocess.CalledProcessError as e:
       logging.error(f"FFPROBE error for {src_file_path}: {e.stderr}")
-      return None, False
+      return None, False, []
     except Exception as e:
       logging.error(f"Error getting Tag info from {src_file_path}: {e}")
-      return None, False
+      return None, False, []
 
-    return total_seconds, True
+    return total_seconds, True, chapters
 
 
   #############################################################################
@@ -506,8 +544,9 @@ class AudioProcessor:
 
 
   #############################################################################
-  def generate_ffmpeg_command(self, src_file_path, dst_file_path):
-    """Generates the FFMPEG command with tempo and optional compression."""
+  def generate_ffmpeg_command(self, src_file_path, dst_file_path, chapters_file=None):
+    """Generates the FFMPEG command with tempo and optional compression.
+    chapters_file: FFMETADATA file with the rescaled chapters (see write_scaled_chapters) or None."""
     # Convert paths to string and handle potential encoding issues
     src_file_path = str(src_file_path)
     # Any audio file will be converted to mp3, since we are using libmp3lame codec
@@ -540,6 +579,11 @@ class AudioProcessor:
       ]
       # Insert after "src_file_path" before "-filter:a"
       ffmpeg_command[4:4] = ffmpeg_compression_params
+    if chapters_file:
+      # Second input: tags still come from the source, chapters (rescaled to the tempo) from the file.
+      # Inserted right after the source: it must precede the output options (incl. compression).
+      # The file has no streams, so ffmpeg's stream selection is unchanged.
+      ffmpeg_command[4:4] = ["-i", str(chapters_file), "-map_metadata", "0", "-map_chapters", "1"]
 
     logging.debug(f"Process File: FFMPEG command: {' '.join(ffmpeg_command)}")
     return ffmpeg_command
@@ -690,6 +734,7 @@ class AudioProcessor:
       self.processed_files_set.add(relative_path)
     process = None  # Define process outside try block
     tmp_dst_path = None  # Temporary ffmpeg output, removed unless the conversion succeeded
+    chapters_file = None  # Temporary FFMETADATA file with the rescaled chapters, always removed
     outcome = None  # "success", "skipped" or "error"; counted once in finally
     converted_sz = None  # (source size, output size) of a successful conversion
     try:
@@ -743,8 +788,12 @@ class AudioProcessor:
       # Display processed filename in progress bar
       self.post_bar(progress_bar, os.path.basename(dst_file_path))
 
+      # Chapters keep their source times in ffmpeg's output: give it times divided by the tempo
+      if file_data.get("chapters") and self.settings.tempo != 1:
+        chapters_file = write_scaled_chapters(file_data["chapters"], self.settings.tempo)
+
       # Generate ffmpeg command with tempo and optional compression
-      ffmpeg_command = self.generate_ffmpeg_command(src_file_path, dst_file_path)
+      ffmpeg_command = self.generate_ffmpeg_command(src_file_path, dst_file_path, chapters_file)
       if self.is_shutting_down:
         return  # Never start ffmpeg while closing
       # Start FFMPEG process for each file (n_threads); only stderr (progress) is read
@@ -810,6 +859,11 @@ class AudioProcessor:
             os.remove(tmp_dst_path)
         except Exception as e:
           logging.warning(f"Failed to remove temporary file {tmp_dst_path}: {e}")
+      if chapters_file is not None:  # ffmpeg has exited (or was killed above)
+        try:
+          os.remove(chapters_file)
+        except Exception as e:
+          logging.warning(f"Failed to remove temporary chapters file {chapters_file}: {e}")
       # Count each file exactly once (interrupted by shutdown: completed, but no outcome)
       with self.processed_files_lock:
         self.files_completed_attempt += 1
@@ -874,11 +928,11 @@ class AudioProcessor:
           else:
             claimed[self.real_path_key(dst_file_path)] = relative_path
             # Get audio file metadata and calculate size
-            duration, success = self.get_metadata_info(settings.ffmpeg_path, full_path)
+            duration, success, chapters = self.get_metadata_info(settings.ffmpeg_path, full_path)
             if success:
               duration_tempo = duration/settings.tempo
               self.file_info[relative_path] = {"duration": duration_tempo, "skipped": False, "errored": False,
-                "dst": dst_file_path, "msg": dst_msg,
+                "dst": dst_file_path, "msg": dst_msg, "chapters": chapters,
                 "replace_existing": overwrite_option == "Overwrite existing files"}
               # logging.debug(f"{relative_path}: dst_est_sz_kbt={dst_est_sz_kbt}")
               dst_seconds = int(duration_tempo)

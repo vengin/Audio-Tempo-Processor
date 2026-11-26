@@ -34,12 +34,13 @@ DEFAULT_SPEC = {
     "hang": 0,              # seconds to sleep after progress, before finishing (to test killing)
     "stderr_hex": None,     # raw bytes (hex) written to stderr before progress (e.g. invalid UTF-8)
     "no_output": False,     # ffmpeg does not create the output file
+    "chapters": [],         # [[start, end, title or null], ...] reported by ffprobe -show_chapters
     "speed": "226x",        # value of "speed=" in the progress lines (e.g. "1.5x" or "N/A")
 }
 
 # ffmpeg options that do NOT take a value. Every other "-xxx" option consumes the next argument.
 FLAGS_WITHOUT_VALUE = {
-    "-vn", "-sn", "-dn", "-y", "-n", "-hide_banner", "-stats", "-nostats", "-nostdin",
+    "-vn", "-sn", "-dn", "-y", "-n", "-hide_banner", "-stats", "-nostats", "-nostdin", "-show_chapters",
 }
 
 
@@ -88,8 +89,13 @@ def write_err(text):
     sys.stderr.flush()
 
 
+def fmt_chapter_time(t):
+    """ffprobe-style chapter time; strings (e.g. "N/A") are reported unchanged."""
+    return t if isinstance(t, str) else f"{float(t):.6f}"
+
+
 def ffprobe(argv):
-    _, positional = parse_args(argv)
+    opts, positional = parse_args(argv)
     if not positional:
         write_err("fake ffprobe: no input\n")
         return 1
@@ -104,7 +110,13 @@ def ffprobe(argv):
         write_err(f"{src}: fake probe failure\n")
         return 1
     duration = spec["probe_duration"] if spec["probe_duration"] is not None else f"{float(spec['duration']):.6f}"
-    sys.stdout.write(json.dumps({"format": {"duration": duration}}))
+    result = {"format": {"duration": duration}}
+    if "-show_chapters" in opts:
+        result["chapters"] = [
+            {"id": i, "time_base": "1/1000", "start_time": fmt_chapter_time(c[0]), "end_time": fmt_chapter_time(c[1]),
+             **({"tags": {"title": c[2]}} if c[2] is not None else {})}
+            for i, c in enumerate(spec["chapters"])]
+    sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
     sys.stdout.flush()
     return 0
 
@@ -137,6 +149,10 @@ def ffmpeg(argv):
 
     doc = {"fake_ffmpeg": True, "args": argv, "input": src, "output": dst,
            "tempo": tempo, "filters": filters}
+    extra_inputs = (opts.get("-i") or [])[1:]
+    if extra_inputs:  # Metadata input (e.g. FFMETADATA chapters): record its content for the tests
+        with open(extra_inputs[0], "r", encoding="utf-8") as f:
+            doc["ffmeta"] = f.read()
     out = None
     if not spec["no_output"]:
         out = open(dst, "w", encoding="utf-8")

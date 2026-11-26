@@ -23,14 +23,14 @@ def spy_ffmpeg_commands(env, monkeypatch, barrier=None):
   calls = []
   original = env.app.generate_ffmpeg_command
 
-  def generate(src, dst):
+  def generate(src, dst, *rest):
     calls.append((os.path.basename(str(src)), os.path.basename(str(dst))))
     if barrier is not None:
       try:
         barrier.wait()
       except threading.BrokenBarrierError:
         pass
-    return original(src, dst)
+    return original(src, dst, *rest)
 
   monkeypatch.setattr(env.app, "generate_ffmpeg_command", generate)
   return calls

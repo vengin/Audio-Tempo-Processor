@@ -37,10 +37,10 @@ def test_unexpected_exception_does_not_stop_remaining_files(make_app, monkeypatc
   env.audio("c.mp3")
   original = env.app.generate_ffmpeg_command
 
-  def generate(src_file_path, dst_file_path):
+  def generate(src_file_path, dst_file_path, *rest):
     if "b_boom" in src_file_path:
       raise RuntimeError("boom")
-    return original(src_file_path, dst_file_path)
+    return original(src_file_path, dst_file_path, *rest)
 
   monkeypatch.setattr(env.app, "generate_ffmpeg_command", generate)
 
