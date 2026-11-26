@@ -144,7 +144,6 @@ class AudioProcessor:
     self.processed_seconds_arr = {}
     self.processed_seconds_arr_lock = threading.Lock()  # Lock for thread-safe access
     self.total_dst_seconds = 0  # Total size of all files
-    self.total_dst_seconds_lock = threading.Lock()  # Lock for thread-safe access
     self.total_dst_sz = 0
     self.total_src_sz = 0
     self.error_files = 0
@@ -563,7 +562,7 @@ class AudioProcessor:
       self._last_progress_update = current_time
 
       # Update processed time under lock
-      with self.total_dst_seconds_lock:
+      with self.processed_seconds_arr_lock:
         total_processed_seconds = sum(self.processed_seconds_arr.values())
       total_progress_percentage = int((total_processed_seconds / self.total_dst_seconds) * 100) if self.total_dst_seconds > 0 else 0
       total_progress_percentage = min(100, total_progress_percentage)
@@ -943,6 +942,8 @@ class AudioProcessor:
     self.skipped_files = 0
     self.error_files = 0
     self.processed_files_set.clear()
+    with self.processed_seconds_arr_lock:
+      self.processed_seconds_arr.clear()  # Per-run progress, drop previous run's seconds
 
     # Remove existing progress bars, before creating new ones
     for progress_bar in self.progress_bars:
