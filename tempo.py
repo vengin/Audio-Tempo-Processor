@@ -35,6 +35,8 @@ DFLT_PRESERVE_TIMESTAMPS = True
 GUI_TIMEOUT = 0.3 # in seconds
 GUI_PUMP_INTERVAL = 50 # in ms; how often the main thread drains the GUI event queue
 UPDATE_STATUS_TIMEOUT = 1 # in seconds
+KILL_TIMEOUT = 1.0 # in seconds; total grace time for terminated ffmpeg processes before they are killed
+SHUTDOWN_TIMEOUT = 5.0 # in seconds; total time on_closing() waits for workers to finish their cleanup
 
 # Immutable snapshot of the processing settings, taken when a run starts (plain values, resolved paths)
 ProcessingSettings = namedtuple("ProcessingSettings", (
@@ -672,6 +674,8 @@ class AudioProcessor:
 
       # Generate ffmpeg command with tempo and optional compression
       ffmpeg_command = self.generate_ffmpeg_command(src_file_path, dst_file_path)
+      if self.is_shutting_down:
+        return  # Never start ffmpeg while closing
       # Start FFMPEG process for each file (n_threads); only stderr (progress) is read
       process = subprocess.Popen(
         ffmpeg_command,
@@ -681,9 +685,12 @@ class AudioProcessor:
         encoding='utf-8', errors='replace',  # Text mode (universal newlines), never fails decoding
         bufsize=1    # Line buffered
       )
-      # Add process to active processes list
+      # Add process to active processes list; on_closing() may already have killed the others
       with self.processes_lock:
-        self.active_processes.append(process)
+        if self.is_shutting_down:
+          process.kill()  # kill_active_processes() already ran (or runs after this): end it now
+        else:
+          self.active_processes.append(process)
 
       # Monitor and update each audio file processing progress
       return_code = self.monitor_progress(process, progress_bar, dst_time, relative_path)
@@ -935,9 +942,11 @@ class AudioProcessor:
     for _ in range(len(self.threads)):
       self.queue.put((None, None))
 
-    # Wait for threads with shorter timeout
+    # Wait (bounded in total) for workers to finish their cleanup (temporary outputs);
+    # workers never touch Tk, so the widgets can be destroyed afterwards
+    deadline = time.monotonic() + SHUTDOWN_TIMEOUT
     for thread in self.threads:
-      thread.join(timeout=0.01)
+      thread.join(timeout=max(0, deadline - time.monotonic()))
       if thread.is_alive():
         logging.warning(f"Worker thread {thread.name} failed to stop gracefully")
 
@@ -1235,20 +1244,37 @@ class AudioProcessor:
 
   #############################################################################
   def kill_active_processes(self):
-    """Terminates all active FFMPEG processes."""
+    """Terminates all active FFMPEG processes: all at once, then one bounded total wait."""
     with self.processes_lock:
-      for process in self.active_processes:
+      processes = list(self.active_processes)
+      self.active_processes.clear()
+      for process in processes:
         try:
           if process.poll() is None:  # Check if process is still running
             process.terminate()  # Try graceful termination first
-            try:
-              process.wait(timeout=1)  # Wait for termination
-            except subprocess.TimeoutExpired:
-              process.kill()  # Force kill if termination takes too long
-              process.wait()
         except Exception as e:
-          logging.error(f"Error killing process: {e}")
-      self.active_processes.clear()
+          logging.error(f"Error terminating process: {e}")
+    # Wait outside the lock with one total timeout, kill the stragglers, wait (bounded) again
+    def wait_all(procs):
+      deadline = time.monotonic() + KILL_TIMEOUT
+      still_running = []
+      for process in procs:
+        try:
+          process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+          still_running.append(process)
+        except Exception as e:
+          logging.error(f"Error waiting for process: {e}")
+      return still_running
+
+    stragglers = wait_all(processes)
+    for process in stragglers:
+      try:
+        process.kill()  # Force kill if termination takes too long
+      except Exception as e:
+        logging.error(f"Error killing process: {e}")
+    if stragglers and wait_all(stragglers):
+      logging.warning("Some ffmpeg processes did not exit after being killed")
 
 
 ###############################################################################
