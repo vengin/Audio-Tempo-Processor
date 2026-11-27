@@ -1,4 +1,5 @@
-"""The remaining time on the progress bars can be switched off ("Show remaining time", on by default)."""
+"""The remaining time on the progress bars can be switched off ("Show remaining time", on by default):
+then nothing is calculated. The checkbox is locked while processing."""
 import pytest
 from tkinter import ttk
 
@@ -70,22 +71,44 @@ def test_switched_on_shows_remaining_time(make_app, monkeypatch):
   assert any(info for b, info in calls if b in env.app.progress_bars)
 
 
-def test_switching_off_while_processing_clears_the_bars(make_app, monkeypatch):
+def test_switched_off_calculates_nothing(make_app, monkeypatch):
+  def fail(*args, **kwargs):
+    raise AssertionError("remaining time calculated although switched off")
+  for name in ("simulate_finish_times", "RateMeter"):
+    monkeypatch.setattr(tempo, name, fail)
+  monkeypatch.setattr(tempo.SpeedModel, "add", fail)
+  env = make_app({"n_threads": 2, "show_remaining_time": "false"})
+  run_long_files(env)
+  assert "3 Files Total: 3 Processed" in env.status()
+  assert env.app.pending_files == {}
+
+
+def test_checkbox_locked_while_processing(make_app, monkeypatch):
+  env = make_app({"n_threads": 2})
+  app = env.app
+  cb = checkbox(env.root, "Show remaining time")[0]
+  assert not cb.instate(["disabled"])
+  states = []
+  original = app.update_time_left
+
+  def update_time_left(run_finished):
+    states.append(cb.instate(["disabled"]))
+    original(run_finished)
+  monkeypatch.setattr(app, "update_time_left", update_time_left)
+  run_long_files(env)
+  assert states and all(states)
+  assert not cb.instate(["disabled"])  # Unlocked when the run ends
+
+
+def test_value_taken_when_the_run_starts(make_app, monkeypatch):
   calls = record_info(monkeypatch)
   env = make_app({"n_threads": 2})
   app = env.app
   original = app.update_time_left
-  state = {"switched": False, "after": []}
 
   def update_time_left(run_finished):
+    app.show_remaining_time_var.set(False)  # Even if changed (e.g. programmatically), this run keeps it on
     original(run_finished)
-    bars = [app.total_progress, *app.progress_bars]
-    if not state["switched"] and any(bar.info_var.get() for bar in bars):
-      app.show_remaining_time_var.set(False)  # The user unticks the box mid-run
-      state["switched"] = True
-    elif state["switched"]:
-      state["after"].append([bar.info_var.get() for bar in bars])
   monkeypatch.setattr(app, "update_time_left", update_time_left)
   run_long_files(env)
-  assert state["switched"] and state["after"]
-  assert all(info == "" for infos in state["after"] for info in infos)
+  assert any(info for b, info in calls if b is app.total_progress)

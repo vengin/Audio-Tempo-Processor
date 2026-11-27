@@ -51,7 +51,7 @@ ETA_TOLERANCE_PCT = 0.05 # interrupt the steady 1 s/s countdown of a shown remai
 # Immutable snapshot of the processing settings, taken when a run starts (plain values, resolved paths)
 ProcessingSettings = namedtuple("ProcessingSettings", (
   "ffmpeg_path", "tempo", "src_dir", "dst_dir", "n_threads", "overwrite_option",
-  "use_compression", "process_current_folder_only", "preserve_timestamps"))
+  "use_compression", "process_current_folder_only", "preserve_timestamps", "show_remaining_time"))
 
 
 def ffprobe_path_for(ffmpeg_path):
@@ -528,8 +528,9 @@ class AudioProcessor:
     folder_opts_frame.grid(row=5, column=1, sticky=tk.W, padx=5)
     ttk.Checkbutton(folder_opts_frame, text="Process current folder only", variable=self.process_current_folder_var).pack(side=tk.LEFT)
 
-    # Remaining time on the progress bars (display only: can be switched on/off while processing)
-    ttk.Checkbutton(folder_opts_frame, text="Show remaining time", variable=self.show_remaining_time_var).pack(side=tk.LEFT, padx=(20, 0))
+    # Remaining time on the progress bars; off: not calculated at all. Fixed while processing (see start_processing)
+    self.show_remaining_time_cb = ttk.Checkbutton(folder_opts_frame, text="Show remaining time", variable=self.show_remaining_time_var)
+    self.show_remaining_time_cb.pack(side=tk.LEFT, padx=(20, 0))
 
     # Run button
     self.run_button = tk.Button(self.master, text="Run", command=self.start_processing, state=tk.NORMAL, height=2, width=20)
@@ -731,8 +732,10 @@ class AudioProcessor:
     stderr_thread.start()
 
     last_msg_line = ""  # Last non-progress stderr line (reported if ffmpeg fails)
-    meter = RateMeter()  # Recent rate of this file (relative speed in update_time_left)
-    meter.add(time.monotonic(), 0)  # Rate from the start until the window fills
+    meter = None  # Recent rate of this file (relative speed in update_time_left); only if remaining time is shown
+    if self.settings.show_remaining_time:
+      meter = RateMeter()
+      meter.add(time.monotonic(), 0)  # Rate from the start until the window fills
     with self.processed_seconds_arr_lock:
       self.running_files[relative_path] = {"bar": progress_bar, "dst_time": dst_time, "processed": 0.0, "rate": 0.0}
     try:
@@ -755,10 +758,11 @@ class AudioProcessor:
               int(match['seconds']) +
               int(match['milliseconds']) / 100.0  # Convert milliseconds to a fraction of a second
             )
-            meter.add(time.monotonic(), processed_seconds)
+            if meter:
+              meter.add(time.monotonic(), processed_seconds)
             with self.processed_seconds_arr_lock:
               self.processed_seconds_arr[relative_path] = processed_seconds #Store by filename
-              self.running_files[relative_path].update(processed=processed_seconds, rate=meter.rate())
+              self.running_files[relative_path].update(processed=processed_seconds, rate=meter.rate() if meter else 0.0)
             progress = min(100, (processed_seconds / dst_time) * 100) if dst_time > 0 else 0 # Do not exceed 100%
             self.gui_queue.put(("progress", progress_bar, progress))
             time.sleep(GUI_TIMEOUT)
@@ -819,19 +823,14 @@ class AudioProcessor:
     """Main thread: shows the remaining time of every running file and of the whole run. All are
     computed together from one simulation of the rest of the run (see simulate_finish_times), so
     e.g. with one file left the overall time equals that file's time."""
+    if not self.settings.show_remaining_time:
+      return  # Switched off for this run: nothing calculated or shown
     now = time.monotonic()
     with self.processed_seconds_arr_lock:
       running = {rel: dict(entry) for rel, entry in self.running_files.items()}
       pending = list(self.pending_files.values())
       total_processed = sum(self.processed_seconds_arr.values())
     self.speed_model.add(now, len(running), total_processed)
-
-    if not self.show_remaining_time_var.get():  # Switched off: nothing shown (the speeds are still learned)
-      self.shown_time_left.clear()
-      for entry in running.values():
-        entry["bar"].set_info("")
-      self.total_progress.set_info("")
-      return
 
     finish, total = {}, None
     if running and self.speed_model.speed(len(running)) and not run_finished:
@@ -1113,7 +1112,8 @@ class AudioProcessor:
               dst_seconds = int(duration_tempo)
               self.total_dst_seconds += dst_seconds
               with self.processed_seconds_arr_lock:
-                self.pending_files[relative_path] = duration_tempo
+                if settings.show_remaining_time:
+                  self.pending_files[relative_path] = duration_tempo
               logging.debug(f"{relative_path}: dst_seconds={dst_seconds}")
             else:
               msg=f"Could not get audio file metadata for {full_path}. Marking as errored."
@@ -1387,6 +1387,7 @@ class AudioProcessor:
 
     # Disabled at once: the scan below may take a while
     self.run_button.config(state=tk.DISABLED)
+    self.show_remaining_time_cb.state(["disabled"])  # This run uses the snapshot value
     self.update_status("Scanning source files...")
 
     # Find, count and queue all audio files in a background thread (ffprobe per file), so the
@@ -1410,6 +1411,7 @@ class AudioProcessor:
       use_compression=bool(self.use_compression_var.get()),
       process_current_folder_only=bool(self.process_current_folder_var.get()),
       preserve_timestamps=bool(self.preserve_timestamps.get()),
+      show_remaining_time=bool(self.show_remaining_time_var.get()),
     )
 
 
@@ -1465,6 +1467,7 @@ class AudioProcessor:
     self.update_status("\n" + msg)
     logging.info(msg)
     self.run_button.config(state=tk.NORMAL)
+    self.show_remaining_time_cb.state(["!disabled"])
 
     # 100%
     if hasattr(self, 'total_progress'):
