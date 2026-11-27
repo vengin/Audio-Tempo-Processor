@@ -36,6 +36,7 @@ DFLT_OVERWRITE_OPTION = "Skip existing files"  # Skip by default
 DFLT_USE_COMPRESSION_OPTION = False  # No compression by default
 DFLT_PROCESS_CURRENT_FOLDER_ONLY = False # Process subfolders by default
 DFLT_PRESERVE_TIMESTAMPS = True
+DFLT_SHOW_REMAINING_TIME = True  # Remaining time (ETA) on the progress bars
 GUI_TIMEOUT = 0.3 # in seconds
 GUI_PUMP_INTERVAL = 50 # in ms; how often the main thread drains the GUI event queue
 UPDATE_STATUS_TIMEOUT = 1 # in seconds
@@ -311,6 +312,7 @@ class AudioProcessor:
     self.overwrite_options = tk.StringVar(value=DFLT_OVERWRITE_OPTION)
     self.use_compression_var = tk.BooleanVar(value=DFLT_USE_COMPRESSION_OPTION)
     self.process_current_folder_var = tk.BooleanVar(value=DFLT_PROCESS_CURRENT_FOLDER_ONLY)
+    self.show_remaining_time_var = tk.BooleanVar(value=DFLT_SHOW_REMAINING_TIME)
     self.preserve_timestamps = tk.BooleanVar(value=DFLT_PRESERVE_TIMESTAMPS)
 
     # Initialize GUI variables with defaults (load_config() overrides them with config values)
@@ -443,6 +445,7 @@ class AudioProcessor:
     load('process_current_folder_only', self.process_current_folder_var, section.getboolean)
     load('overwrite_option', self.overwrite_options, section.get, lambda option: option in OVERWRITE_OPTIONS)
     load('preserve_timestamps', self.preserve_timestamps, section.getboolean)
+    load('show_remaining_time', self.show_remaining_time_var, section.getboolean)
 
     if invalid:
       msg = "Invalid values in the config file (defaults used instead):\n" + "\n".join(invalid)
@@ -467,6 +470,7 @@ class AudioProcessor:
     self.config['DEFAULT']['use_compression'] = str(self.use_compression_var.get()).lower()
     self.config['DEFAULT']['process_current_folder_only'] = str(self.process_current_folder_var.get()).lower()
     self.config['DEFAULT']['preserve_timestamps'] = str(self.preserve_timestamps.get())
+    self.config['DEFAULT']['show_remaining_time'] = str(self.show_remaining_time_var.get()).lower()
     try:
       with open(DFLT_CONFIG_FILE, 'w') as configfile:
         self.config.write(configfile)
@@ -520,7 +524,12 @@ class AudioProcessor:
     ttk.Checkbutton(self.master, text="Use compression", variable=self.use_compression_var).grid(row=5, column=0, sticky=tk.W, padx=5)
 
     # Process Current Folder Only Checkbox
-    ttk.Checkbutton(self.master, text="Process current folder only", variable=self.process_current_folder_var).grid(row=5, column=1, sticky=tk.W, padx=5)
+    folder_opts_frame = ttk.Frame(self.master)
+    folder_opts_frame.grid(row=5, column=1, sticky=tk.W, padx=5)
+    ttk.Checkbutton(folder_opts_frame, text="Process current folder only", variable=self.process_current_folder_var).pack(side=tk.LEFT)
+
+    # Remaining time on the progress bars (display only: can be switched on/off while processing)
+    ttk.Checkbutton(folder_opts_frame, text="Show remaining time", variable=self.show_remaining_time_var).pack(side=tk.LEFT, padx=(20, 0))
 
     # Run button
     self.run_button = tk.Button(self.master, text="Run", command=self.start_processing, state=tk.NORMAL, height=2, width=20)
@@ -816,6 +825,13 @@ class AudioProcessor:
       pending = list(self.pending_files.values())
       total_processed = sum(self.processed_seconds_arr.values())
     self.speed_model.add(now, len(running), total_processed)
+
+    if not self.show_remaining_time_var.get():  # Switched off: nothing shown (the speeds are still learned)
+      self.shown_time_left.clear()
+      for entry in running.values():
+        entry["bar"].set_info("")
+      self.total_progress.set_info("")
+      return
 
     finish, total = {}, None
     if running and self.speed_model.speed(len(running)) and not run_finished:
