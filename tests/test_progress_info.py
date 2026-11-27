@@ -22,7 +22,7 @@ def test_time_left_text():
 
 
 def test_rate_meter_follows_recent_speed():
-  meter = tempo.RateMeter(window=10)
+  meter = tempo.RateMeter(window=10, min_span=0)
   assert meter.rate() == 0 and meter.time_left(30) is None  # Not measurable yet
   meter.add(0, 0)
   meter.add(10, 10)  # 1 s/s
@@ -34,6 +34,15 @@ def test_rate_meter_follows_recent_speed():
   assert meter.rate() == 10 and meter.time_left(100) == 10
   meter.add(26, 160)  # Stalled: rate still from the window, not 0
   assert meter.rate() == 130 / 14
+
+
+def test_rate_meter_needs_a_minimum_span():
+  meter = tempo.RateMeter(window=10, min_span=3)
+  meter.add(0, 0)
+  meter.add(1, 100)  # Only 1 s measured (e.g. ffmpeg start-up): not used
+  assert meter.rate() == 0 and meter.time_left(1000) is None
+  meter.add(3, 600)
+  assert meter.rate() == 200 and meter.time_left(1000) == 5
 
 
 def test_overall_time_left_not_less_than_slowest_running_file(env, monkeypatch):
@@ -69,6 +78,7 @@ LEFT = re.compile(r"^\d+:\d\d(:\d\d)? left$")
 def test_file_bar_shows_time_left_then_clears(make_app, monkeypatch):
   calls = record_info(monkeypatch)
   env = make_app({"tempo": 2.0, "n_threads": 1})
+  monkeypatch.setattr(tempo, "RATE_MIN_SPAN", 0.0)  # Short fake runs
   env.audio("a.mp3", duration=80000, steps=4, step_delay=0.2, speed="N/A")  # Long audio: time left > 0
   env.run()
   bar = env.app.progress_bars[0]
@@ -81,6 +91,7 @@ def test_file_bar_shows_time_left_then_clears(make_app, monkeypatch):
 
 def test_overall_bar_shows_time_left_then_clears(make_app, monkeypatch):
   calls = record_info(monkeypatch)
+  monkeypatch.setattr(tempo, "RATE_MIN_SPAN", 0.0)  # Short fake runs
   env = make_app({"n_threads": 2})
   for name in ("a.mp3", "b.mp3", "c.mp3"):
     env.audio(name, duration=80000, steps=4, step_delay=0.2)

@@ -41,6 +41,7 @@ UPDATE_STATUS_TIMEOUT = 1 # in seconds
 KILL_TIMEOUT = 1.0 # in seconds; total grace time for terminated ffmpeg processes before they are killed
 SHUTDOWN_TIMEOUT = 5.0 # in seconds; total time on_closing() waits for workers to finish their cleanup
 RATE_WINDOW = 10.0 # in seconds; remaining times are estimated from the processing rate over this recent window
+RATE_MIN_SPAN = 3.0 # in seconds; no remaining time is shown before the rate was measured over this long
 
 # Immutable snapshot of the processing settings, taken when a run starts (plain values, resolved paths)
 ProcessingSettings = namedtuple("ProcessingSettings", (
@@ -110,8 +111,10 @@ class RateMeter:
   """Recent rate of a growing amount (e.g. audio seconds converted per wall-clock second), measured
   over the last `window` seconds. A recent rate follows speed changes (e.g. a file speeds up once
   the other files finished), unlike ffmpeg's speed= (an average since the file started)."""
-  def __init__(self, window=RATE_WINDOW):
+  def __init__(self, window=RATE_WINDOW, min_span=None):
     self.window = window
+    # A rate measured over a shorter time (e.g. ffmpeg start-up) is not used
+    self.min_span = RATE_MIN_SPAN if min_span is None else min_span
     self.samples = collections.deque()  # (time, amount), oldest first
 
   def add(self, t, amount):
@@ -125,7 +128,7 @@ class RateMeter:
     if len(self.samples) < 2:
       return 0
     (t0, a0), (t1, a1) = self.samples[0], self.samples[-1]
-    return (a1 - a0) / (t1 - t0) if t1 > t0 and a1 > a0 else 0
+    return (a1 - a0) / (t1 - t0) if t1 - t0 >= self.min_span and a1 > a0 else 0
 
   def time_left(self, remaining_amount):
     """Seconds needed for remaining_amount at the recent rate; None if the rate is unknown."""
