@@ -208,7 +208,7 @@ class CustomProgressBar(tk.Canvas):
 
   #############################################################################
   def set_display_text(self, display_text):
-    """Sets the display text (filename), clears the speed/ETA info and redraws the bar."""
+    """Sets the display text (filename), clears the remaining time and redraws the bar."""
     self.filename_var.set(display_text)
     self.info_var.set("")
     self.draw_progress_bar()
@@ -216,7 +216,7 @@ class CustomProgressBar(tk.Canvas):
 
   #############################################################################
   def set_info(self, info):
-    """Sets the speed/ETA info shown after the display text and redraws the bar."""
+    """Sets the remaining time shown at the right edge of the bar and redraws the bar."""
     self.info_var.set(info)
     self.draw_progress_bar()
 
@@ -1092,24 +1092,39 @@ class AudioProcessor:
     num_threads = min(self.settings.n_threads, self.total_files)
     self.active_threads = num_threads
 
+    # Every worker gets its own first file up front, so each progress bar shows a file. Otherwise the
+    # first worker could take all quick files (skipped/errored) before the others even started.
+    first_items = []
+    for _ in range(num_threads):
+      try:
+        first_items.append(self.queue.get_nowait())
+        self.queue.task_done()  # Taken out of the queue: the worker processes it directly
+      except queue.Empty:
+        first_items.append(None)
+
     for i in range(num_threads):
-      thread = threading.Thread(target=self.worker, args=(i,), name=f"Worker-{i}")
+      thread = threading.Thread(target=self.worker, args=(i, first_items[i]), name=f"Worker-{i}")
       thread.daemon = True  # Make thread daemon so it doesn't prevent program exit
       self.threads.append(thread)
       thread.start()
 
 
   #############################################################################
-  def worker(self, thread_index):
-    """Worker function for each thread, processing files from the queue."""
+  def worker(self, thread_index, first_item=None):
+    """Worker function for each thread: processes first_item (if any), then files from the queue."""
     while not self.is_shutting_down:  # Check shutdown flag
       try:
-        # Reduced timeout to make thread more responsive to shutdown
-        file_path, relative_path = self.queue.get(timeout=0.1)
+        from_queue = first_item is None
+        if from_queue:
+          # Reduced timeout to make thread more responsive to shutdown
+          file_path, relative_path = self.queue.get(timeout=0.1)
+        else:
+          (file_path, relative_path), first_item = first_item, None
 
         # Check shutdown flag immediately after getting item
         if file_path is None or self.is_shutting_down:
-          self.queue.task_done()
+          if from_queue:
+            self.queue.task_done()
           break
 
         try:
@@ -1120,7 +1135,8 @@ class AudioProcessor:
             self.post_status(msg)
             logging.exception(msg)
         finally:
-          self.queue.task_done()  # Exactly once per queued item
+          if from_queue:
+            self.queue.task_done()  # Exactly once per queued item
 
         # Check if this was the last file
         if len(self.processed_files_set) >= self.total_files:
