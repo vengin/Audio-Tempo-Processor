@@ -1,4 +1,6 @@
-"""Progress bars show the processing speed and the remaining time (ETA), per file and overall."""
+"""Progress bars show the remaining time, per file and overall, estimated from the recent processing rate."""
+import re
+
 import pytest
 
 import tempo
@@ -11,17 +13,42 @@ def test_format_eta(seconds, text):
   assert tempo.format_eta(seconds) == text
 
 
-@pytest.mark.parametrize("speed, text", [(1.53, "1.5x"), (0.25, "0.2x"), (9.94, "9.9x"), (10, "10x"), (226.4, "226x")])
-def test_format_speed(speed, text):
-  assert tempo.format_speed(speed) == text
+def test_time_left_text():
+  assert tempo.time_left_text(75) == "1:15 left"
+  assert tempo.time_left_text(3725) == "1:02:05 left"
+  assert tempo.time_left_text(None) == ""  # Unknown
+  assert tempo.time_left_text(0) == ""     # Nothing left
+  assert tempo.time_left_text(-1) == ""
 
 
-def test_progress_info():
-  assert tempo.progress_info(2.0, 30) == "2.0x  ETA 0:15"
-  assert tempo.progress_info(0, 30) == ""      # Speed unknown
-  assert tempo.progress_info(None, 30) == ""
-  assert tempo.progress_info(2.0, 0) == ""     # Nothing left
-  assert tempo.progress_info(2.0, -1) == ""
+def test_rate_meter_follows_recent_speed():
+  meter = tempo.RateMeter(window=10)
+  assert meter.rate() == 0 and meter.time_left(30) is None  # Not measurable yet
+  meter.add(0, 0)
+  meter.add(10, 10)  # 1 s/s
+  assert meter.rate() == 1 and meter.time_left(30) == 30
+  meter.add(11, 20)
+  meter.add(12, 30)  # Now 10 s/s: within the window the rate is mixed
+  assert meter.rate() == 30 / 12
+  meter.add(25, 160)  # 10 s/s for 13 s: samples older than the window are dropped
+  assert meter.rate() == 10 and meter.time_left(100) == 10
+  meter.add(26, 160)  # Stalled: rate still from the window, not 0
+  assert meter.rate() == 130 / 14
+
+
+def test_overall_time_left_not_less_than_slowest_running_file(env, monkeypatch):
+  app = env.app
+  now = [100.0]
+  monkeypatch.setattr(tempo.time, "monotonic", lambda: now[0])
+  app.total_dst_seconds = 1000
+  app.total_meter = tempo.RateMeter()
+  app.total_meter.add(90, 0)  # 900 s of audio in the last 10 s: combined rate 90 s/s ...
+  assert app.overall_time_left(900) == 100 / 90  # ... so the remaining 100 s need 1.1 s
+  app.file_time_left = {"last.mp3": (99.0, 38.0)}  # But the last running file needed 38 s (1 s ago)
+  assert app.overall_time_left(900) == 37.0
+  app.file_time_left = {}
+  app.total_meter = tempo.RateMeter()
+  assert app.overall_time_left(0) is None  # Nothing measurable yet
 
 
 def record_info(monkeypatch):
@@ -36,41 +63,33 @@ def record_info(monkeypatch):
   return calls
 
 
-def test_file_bar_shows_ffmpeg_speed_and_eta(make_app, monkeypatch):
+LEFT = re.compile(r"^\d+:\d\d(:\d\d)? left$")
+
+
+def test_file_bar_shows_time_left_then_clears(make_app, monkeypatch):
   calls = record_info(monkeypatch)
   env = make_app({"tempo": 2.0, "n_threads": 1})
-  env.audio("a.mp3", duration=80, steps=4, speed="2.0x")  # 40 s output: 10 s done per step
+  env.audio("a.mp3", duration=80000, steps=4, step_delay=0.2, speed="N/A")  # Long audio: time left > 0
   env.run()
   bar = env.app.progress_bars[0]
   infos = [info for b, info in calls if b is bar]
-  # remaining 30 s at 2.0x -> 15 s; 20 s -> 10 s; 10 s -> 5 s
-  assert "2.0x  ETA 0:15" in infos
-  assert "2.0x  ETA 0:05" in infos
-  assert infos[-1] == ""  # File finished: speed/ETA removed
-  assert bar.info_var.get() == ""
+  shown = [info for info in infos if info]
+  assert shown and all(LEFT.match(info) for info in shown), shown
+  assert infos[-1] == ""  # File finished: remaining time removed
+  assert bar.info_var.get() == "" and env.app.file_time_left == {}
 
 
-def test_file_bar_measures_speed_if_ffmpeg_reports_none(make_app, monkeypatch):
-  calls = record_info(monkeypatch)
-  env = make_app({"n_threads": 1})
-  env.audio("a.mp3", duration=80, steps=4, speed="N/A")
-  env.run()
-  bar = env.app.progress_bars[0]
-  infos = [info for b, info in calls if b is bar and info]
-  assert infos and all("x  ETA " in info for info in infos)
-
-
-def test_overall_bar_shows_speed_and_eta_then_clears(make_app, monkeypatch):
+def test_overall_bar_shows_time_left_then_clears(make_app, monkeypatch):
   calls = record_info(monkeypatch)
   env = make_app({"n_threads": 2})
   for name in ("a.mp3", "b.mp3", "c.mp3"):
-    env.audio(name, duration=80, steps=4, step_delay=0.1)
+    env.audio(name, duration=80000, steps=4, step_delay=0.2)
   env.run()
   total = env.app.total_progress
-  infos = [info for b, info in calls if b is total]
-  assert any("x  ETA " in info for info in infos)
+  shown = [info for b, info in calls if b is total and info]
+  assert shown and all(LEFT.match(info) for info in shown), shown
   assert total.filename_var.get() == "100%  3/3"
-  assert total.info_var.get() == ""  # Run finished: no ETA left over
+  assert total.info_var.get() == ""  # Run finished: no remaining time left over
 
 
 def text_items(bar):
@@ -83,13 +102,13 @@ def test_info_is_right_aligned_and_does_not_move_the_name(env):
   bar = tempo.CustomProgressBar(env.root, width=600, height=20)
   bar.set_display_text("a.mp3")
   name_alone = text_items(bar)["a.mp3"]
-  bar.set_info("2.0x  ETA 0:15")
+  bar.set_info("0:15 left")
   items = text_items(bar)
-  assert set(items) == {"a.mp3", "2.0x  ETA 0:15"}
+  assert set(items) == {"a.mp3", "0:15 left"}
   assert items["a.mp3"] == name_alone  # Filename stays centered, unchanged
   assert name_alone[2] == "center"
-  x, y, anchor, font = items["2.0x  ETA 0:15"]
+  x, y, anchor, font = items["0:15 left"]
   assert (x, anchor) == (bar.winfo_width() - 8, "e")  # Right edge, inside the bar
   assert font != name_alone[3]  # Own font
-  bar.set_display_text("b.mp3")  # Next file: old speed/ETA must not stay
+  bar.set_display_text("b.mp3")  # Next file: old remaining time must not stay
   assert bar.info_var.get() == "" and set(text_items(bar)) == {"b.mp3"}

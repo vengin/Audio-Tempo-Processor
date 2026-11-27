@@ -14,6 +14,7 @@ import time
 import logging
 import re
 import shutil
+import collections
 import tempfile
 from collections import namedtuple
 
@@ -39,6 +40,7 @@ GUI_PUMP_INTERVAL = 50 # in ms; how often the main thread drains the GUI event q
 UPDATE_STATUS_TIMEOUT = 1 # in seconds
 KILL_TIMEOUT = 1.0 # in seconds; total grace time for terminated ffmpeg processes before they are killed
 SHUTDOWN_TIMEOUT = 5.0 # in seconds; total time on_closing() waits for workers to finish their cleanup
+RATE_WINDOW = 10.0 # in seconds; remaining times are estimated from the processing rate over this recent window
 
 # Immutable snapshot of the processing settings, taken when a run starts (plain values, resolved paths)
 ProcessingSettings = namedtuple("ProcessingSettings", (
@@ -97,16 +99,38 @@ def format_eta(seconds):
   return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
 
 
-def format_speed(speed):
-  """Processing speed (output seconds per wall-clock second), e.g. 1.53 -> '1.5x', 226.4 -> '226x'."""
-  return f"{speed:.1f}x" if speed < 10 else f"{speed:.0f}x"
-
-
-def progress_info(speed, remaining_seconds):
-  """'<speed>  ETA <time>' for a progress bar; '' if the speed is unknown or nothing remains."""
-  if not speed or speed <= 0 or remaining_seconds <= 0:
+def time_left_text(seconds):
+  """Remaining (wall-clock) time for a progress bar, e.g. '1:15 left'; '' if unknown (None) or none left."""
+  if seconds is None or seconds <= 0:
     return ""
-  return f"{format_speed(speed)}  ETA {format_eta(remaining_seconds / speed)}"
+  return f"{format_eta(seconds)} left"
+
+
+class RateMeter:
+  """Recent rate of a growing amount (e.g. audio seconds converted per wall-clock second), measured
+  over the last `window` seconds. A recent rate follows speed changes (e.g. a file speeds up once
+  the other files finished), unlike ffmpeg's speed= (an average since the file started)."""
+  def __init__(self, window=RATE_WINDOW):
+    self.window = window
+    self.samples = collections.deque()  # (time, amount), oldest first
+
+  def add(self, t, amount):
+    self.samples.append((t, amount))
+    # Drop samples older than the window, but keep one at (or just beyond) the window start
+    while len(self.samples) > 2 and t - self.samples[1][0] >= self.window:
+      self.samples.popleft()
+
+  def rate(self):
+    """Amount per second over the window; 0 if not yet measurable."""
+    if len(self.samples) < 2:
+      return 0
+    (t0, a0), (t1, a1) = self.samples[0], self.samples[-1]
+    return (a1 - a0) / (t1 - t0) if t1 > t0 and a1 > a0 else 0
+
+  def time_left(self, remaining_amount):
+    """Seconds needed for remaining_amount at the recent rate; None if the rate is unknown."""
+    rate = self.rate()
+    return max(0, remaining_amount) / rate if rate > 0 else None
 
 
 #############################################################################
@@ -119,11 +143,11 @@ class CustomProgressBar(tk.Canvas):
     super().__init__(master, *args, **kwargs)
     self.progress_var = tk.DoubleVar()
     self.filename_var = tk.StringVar()
-    self.info_var = tk.StringVar()  # Speed/ETA shown at the right edge (see set_info)
+    self.info_var = tk.StringVar()  # Remaining time shown at the right edge (see set_info)
 
     # Set bald font based on parameter
     self.text_font = ('TkDefaultFont', 9, 'bold') if use_bold_font else ('TkDefaultFont', 9)
-    # Speed/ETA: fixed-width digits, so the changing numbers do not jitter
+    # Remaining time: fixed-width digits, so the changing numbers do not jitter
     self.info_font = ('Consolas', 8)
 
     # Bind configure event to handle resizing
@@ -154,7 +178,7 @@ class CustomProgressBar(tk.Canvas):
     if fill_width > 0:
       self.create_rectangle(2, 2, fill_width+2, height-2, fill="#A8D8A8")#, outline="")
 
-    # Draw centered text (the speed/ETA is drawn separately, so the filename never moves)
+    # Draw centered text (the remaining time is drawn separately, so the filename never moves)
     self.create_text(
       width / 2, height / 2,
       text=self.filename_var.get(),
@@ -163,7 +187,7 @@ class CustomProgressBar(tk.Canvas):
       font=self.text_font  # Bald font (optionally)
     )
 
-    # Draw the speed/ETA right-aligned inside the bar
+    # Draw the remaining time right-aligned inside the bar
     if self.info_var.get():
       self.create_text(
         width - 8, height / 2,
@@ -239,7 +263,9 @@ class AudioProcessor:
     self.processed_files_lock = threading.Lock()  # Lock for thread-safe access to counters
     self.processed_files_set_lock = threading.Lock()  # Separate lock for processed_files_set
     self.processed_seconds_arr = {}
-    self.processed_seconds_arr_lock = threading.Lock()  # Lock for thread-safe access
+    self.processed_seconds_arr_lock = threading.Lock()  # Lock for thread-safe access (also file_time_left)
+    self.file_time_left = {}  # relative path -> (monotonic time, remaining seconds) of running files
+    self.total_meter = RateMeter()  # Recent combined rate of all threads (see overall_time_left)
     self.total_dst_seconds = 0  # Total size of all files
     self.total_dst_sz = 0  # Output size of successfully converted files (compression ratio)
     self.total_src_sz = 0  # Source size of successfully converted files (compression ratio)
@@ -622,7 +648,8 @@ class AudioProcessor:
     stderr_thread.start()
 
     last_msg_line = ""  # Last non-progress stderr line (reported if ffmpeg fails)
-    start_time = time.monotonic()  # Fallback speed, if ffmpeg does not report one
+    meter = RateMeter()
+    meter.add(time.monotonic(), 0)  # Rate from the start until the window fills
     try:
       while True:
         try:
@@ -647,11 +674,16 @@ class AudioProcessor:
               self.processed_seconds_arr[relative_path] = processed_seconds #Store by filename
             progress = min(100, (processed_seconds / dst_time) * 100) if dst_time > 0 else 0 # Do not exceed 100%
             self.gui_queue.put(("progress", progress_bar, progress))
-            # Speed as reported by ffmpeg ("speed=N/A" early on: measure it from the elapsed time)
-            speed_match = re.search(r"speed=\s*(?P<speed>\d+(?:\.\d+)?)x", line)
-            elapsed = time.monotonic() - start_time
-            speed = float(speed_match['speed']) if speed_match else (processed_seconds / elapsed if elapsed > 0 else 0)
-            self.gui_queue.put(("info", progress_bar, progress_info(speed, dst_time - processed_seconds)))
+            # Remaining time of this file at its recent rate (also used for the overall estimate)
+            now = time.monotonic()
+            meter.add(now, processed_seconds)
+            time_left = meter.time_left(dst_time - processed_seconds)
+            with self.processed_seconds_arr_lock:
+              if time_left is None:
+                self.file_time_left.pop(relative_path, None)
+              else:
+                self.file_time_left[relative_path] = (now, time_left)
+            self.gui_queue.put(("info", progress_bar, time_left_text(time_left)))
             time.sleep(GUI_TIMEOUT)
 
         except queue.Empty:
@@ -663,7 +695,9 @@ class AudioProcessor:
       logging.exception(f"Error monitoring progress for {relative_path}: {e}")
     finally:
       self.gui_queue.put(("progress", progress_bar, 100))
-      self.gui_queue.put(("info", progress_bar, ""))  # File finished: no speed/ETA
+      self.gui_queue.put(("info", progress_bar, ""))  # File finished: no remaining time
+      with self.processed_seconds_arr_lock:
+        self.file_time_left.pop(relative_path, None)
       # stderr EOF does not mean ffmpeg has exited: wait for its exit code
       return_code = None
       while process is not None:
@@ -685,6 +719,20 @@ class AudioProcessor:
         self.post_status(msg)
       stderr_thread.join()
     return return_code
+
+
+  #############################################################################
+  def overall_time_left(self, total_processed_seconds):
+    """Remaining time of the run (main thread): the work left at the recent combined rate of all
+    threads, but never less than the remaining time of the slowest running file (at the end of a
+    run fewer files run in parallel, so the combined rate drops)."""
+    now = time.monotonic()
+    self.total_meter.add(now, total_processed_seconds)
+    estimates = [self.total_meter.time_left(self.total_dst_seconds - total_processed_seconds)]
+    with self.processed_seconds_arr_lock:
+      estimates += [left - (now - t) for t, left in self.file_time_left.values()]
+    estimates = [e for e in estimates if e is not None]
+    return max(estimates) if estimates else None
 
 
   #############################################################################
@@ -712,11 +760,9 @@ class AudioProcessor:
 
       total_progress_message = f"{total_progress_percentage}%  {files_completed}/{self.total_files}"
 
-      # Overall speed: output seconds of all threads together per wall-clock second of this run
-      elapsed = current_time - self.start_time if self.start_time else 0
-      overall_speed = total_processed_seconds / elapsed if elapsed > 0 else 0
-      remaining_seconds = self.total_dst_seconds - total_processed_seconds
-      total_progress_info = progress_info(overall_speed, remaining_seconds) if files_completed < self.total_files else ""
+      total_progress_info = ""
+      if files_completed < self.total_files:
+        total_progress_info = time_left_text(self.overall_time_left(total_processed_seconds))
 
       # Wrap GUI updates in try-except
       try:
@@ -1025,10 +1071,12 @@ class AudioProcessor:
 
     for progress_bar in self.progress_bars:
       progress_bar.set_progress(0)
-    self.total_progress.set_display_text("0%  0/0")  # Also clears the previous run's speed/ETA
+    self.total_progress.set_display_text("0%  0/0")  # Also clears the previous run's remaining time
     self.total_progress.set_progress(0)
 
     self.start_time = time.time()
+    self.total_meter = RateMeter()
+    self.total_meter.add(time.monotonic(), 0)
     if self.ffmpeg_path_note:
       self.update_status(self.ffmpeg_path_note)
     msg = "Starting processing..."
@@ -1183,6 +1231,7 @@ class AudioProcessor:
     self.processed_files_set.clear()
     with self.processed_seconds_arr_lock:
       self.processed_seconds_arr.clear()  # Per-run progress, drop previous run's seconds
+      self.file_time_left.clear()
     self.total_src_sz = 0
     self.total_dst_sz = 0
 
