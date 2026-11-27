@@ -1,4 +1,4 @@
-"""Progress bars show the remaining time, per file and overall, estimated from the recent processing rate."""
+"""Progress bars show the remaining time, per file and overall, from a simulation of the rest of the run."""
 import re
 
 import pytest
@@ -14,8 +14,8 @@ def test_format_eta(seconds, text):
 
 
 def test_time_left_text():
-  assert tempo.time_left_text(75) == "1:15 left"
-  assert tempo.time_left_text(3725) == "1:02:05 left"
+  assert tempo.time_left_text(75) == "1:15"
+  assert tempo.time_left_text(3725) == "1:02:05"
   assert tempo.time_left_text(None) == ""  # Unknown
   assert tempo.time_left_text(0) == ""     # Nothing left
   assert tempo.time_left_text(-1) == ""
@@ -45,19 +45,53 @@ def test_rate_meter_needs_a_minimum_span():
   assert meter.rate() == 200 and meter.time_left(1000) == 5
 
 
-def test_overall_time_left_not_less_than_slowest_running_file(env, monkeypatch):
+def learned(model, n, speed, t0=0.0):
+  """Lets model measure `speed` per file with n files running (from t0 for 10 s)."""
+  model.add(t0, n, 0)
+  model.add(t0 + 10, n, n * speed * 10)
+
+
+def test_speed_model_learns_per_number_of_files():
+  model = tempo.SpeedModel()
+  assert model.speed(4) is None  # Nothing measured yet
+  learned(model, 6, 70)
+  assert model.speed(6) == pytest.approx(70)
+  assert model.speed(12) == pytest.approx(35)  # More files: the total speed is shared
+  assert model.speed(5) == pytest.approx(84)  # Fewer files: same total speed (420) ...
+  assert model.speed(1) == pytest.approx(70 * 6 ** 0.5)  # ... but one file at most sqrt(6) times faster
+  learned(model, 2, 172, t0=100)  # Measured later in the run: used from now on
+  assert model.speed(2) == pytest.approx(172)
+  assert model.speed(1) == pytest.approx(172 * 2 ** 0.5)
+  assert model.speed(6) == pytest.approx(70)
+
+
+def test_simulation_speeds_up_files_when_others_finish():
+  speed = {2: 100, 1: 150}.get
+  finish, total = tempo.simulate_finish_times({"a": (1000, 1.0), "b": (500, 1.0)}, [], speed)
+  # Both at 100/s until b finishes (5 s); then a alone at 150/s: 500 left -> 3.33 s
+  assert finish["b"] == pytest.approx(5)
+  assert finish["a"] == pytest.approx(5 + 500 / 150)
+  assert total == pytest.approx(finish["a"])
+
+
+def test_simulation_starts_pending_files_and_uses_file_factors():
+  speed = lambda n: 100.0
+  finish, total = tempo.simulate_finish_times({"a": (1000, 2.0), "b": (100, 1.0)}, [300, 50], speed)
+  assert finish["a"] == pytest.approx(5)    # 200/s
+  assert finish["b"] == pytest.approx(1)
+  # Pending files take b's place: 300 (1..4 s), then 50 (4..4.5 s)
+  assert set(finish) == {"a", "b"} and total == pytest.approx(5)
+  finish, total = tempo.simulate_finish_times({"b": (100, 1.0)}, [300, 600], speed)
+  assert finish == {"b": pytest.approx(1)} and total == pytest.approx(10)
+
+
+def test_shown_time_counts_down_steadily(env):
   app = env.app
-  now = [100.0]
-  monkeypatch.setattr(tempo.time, "monotonic", lambda: now[0])
-  app.total_dst_seconds = 1000
-  app.total_meter = tempo.RateMeter()
-  app.total_meter.add(90, 0)  # 900 s of audio in the last 10 s: combined rate 90 s/s ...
-  assert app.overall_time_left(900) == 100 / 90  # ... so the remaining 100 s need 1.1 s
-  app.file_time_left = {"last.mp3": (99.0, 38.0)}  # But the last running file needed 38 s (1 s ago)
-  assert app.overall_time_left(900) == 37.0
-  app.file_time_left = {}
-  app.total_meter = tempo.RateMeter()
-  assert app.overall_time_left(0) is None  # Nothing measurable yet
+  assert app.steady_time_left("a", 100.0, now=0.0) == 100.0
+  assert app.steady_time_left("a", 98.5, now=1.0) == 99.0   # Close to 100 - 1: keep counting down
+  assert app.steady_time_left("a", 98.9, now=2.0) == 98.0   # Never ticks up by a little
+  assert app.steady_time_left("a", 80.0, now=3.0) == 80.0   # Real change: follow at once
+  assert app.steady_time_left("a", None, now=4.0) is None   # Unknown: nothing shown
 
 
 def record_info(monkeypatch):
@@ -72,13 +106,14 @@ def record_info(monkeypatch):
   return calls
 
 
-LEFT = re.compile(r"^\d+:\d\d(:\d\d)? left$")
+LEFT = re.compile(r"^\d+:\d\d(:\d\d)?$")
 
 
 def test_file_bar_shows_time_left_then_clears(make_app, monkeypatch):
   calls = record_info(monkeypatch)
   env = make_app({"tempo": 2.0, "n_threads": 1})
   monkeypatch.setattr(tempo, "RATE_MIN_SPAN", 0.0)  # Short fake runs
+  monkeypatch.setattr(tempo, "SPEED_MIN_SPAN", 0.0)
   env.audio("a.mp3", duration=80000, steps=4, step_delay=0.2, speed="N/A")  # Long audio: time left > 0
   env.run()
   bar = env.app.progress_bars[0]
@@ -86,12 +121,13 @@ def test_file_bar_shows_time_left_then_clears(make_app, monkeypatch):
   shown = [info for info in infos if info]
   assert shown and all(LEFT.match(info) for info in shown), shown
   assert infos[-1] == ""  # File finished: remaining time removed
-  assert bar.info_var.get() == "" and env.app.file_time_left == {}
+  assert bar.info_var.get() == "" and env.app.running_files == {}
 
 
 def test_overall_bar_shows_time_left_then_clears(make_app, monkeypatch):
   calls = record_info(monkeypatch)
   monkeypatch.setattr(tempo, "RATE_MIN_SPAN", 0.0)  # Short fake runs
+  monkeypatch.setattr(tempo, "SPEED_MIN_SPAN", 0.0)
   env = make_app({"n_threads": 2})
   for name in ("a.mp3", "b.mp3", "c.mp3"):
     env.audio(name, duration=80000, steps=4, step_delay=0.2)
@@ -123,3 +159,26 @@ def test_info_is_right_aligned_and_does_not_move_the_name(env):
   assert font != name_alone[3]  # Own font
   bar.set_display_text("b.mp3")  # Next file: old remaining time must not stay
   assert bar.info_var.get() == "" and set(text_items(bar)) == {"b.mp3"}
+
+
+def test_overall_time_equals_last_file_time(make_app, monkeypatch):
+  """With no file waiting, the overall time is exactly the largest time of the running files."""
+  monkeypatch.setattr(tempo, "RATE_MIN_SPAN", 0.0)  # Short fake runs
+  monkeypatch.setattr(tempo, "SPEED_MIN_SPAN", 0.0)
+  env = make_app({"n_threads": 2})
+  env.audio("long.mp3", duration=400000, steps=12, step_delay=0.2)
+  env.audio("short.mp3", duration=100000, steps=4, step_delay=0.2)
+  app = env.app
+  checked = []
+  original = app.update_time_left
+
+  def update_time_left(run_finished):
+    original(run_finished)
+    files = [bar.info_var.get() for bar in app.progress_bars if bar.info_var.get()]
+    if not app.pending_files and files:
+      checked.append((app.total_progress.info_var.get(), files))
+  monkeypatch.setattr(app, "update_time_left", update_time_left)
+  env.run()
+  assert checked
+  for total, files in checked:
+    assert total == max(files, key=lambda text: [int(x) for x in text.split(":")]), checked
