@@ -1482,17 +1482,17 @@ class AudioProcessor:
 
   #############################################################################
   def setup_logging(self, log_level='INFO'):
-    """Sets up logging to a file."""
+    """Sets up logging to a file (UTF-8: filenames often have non-ASCII characters)."""
     log_file = DFLT_LOG_FILE
 
     if log_level.upper() == 'DEBUG':
-      logging.basicConfig(filename=log_file, level=logging.DEBUG,
+      logging.basicConfig(filename=log_file, encoding='utf-8', level=logging.DEBUG,
         format='%(asctime)s - %(levelname)s - %(message)s')
     else:  # INFO level
-      logging.basicConfig(filename=log_file, level=logging.INFO, format='%(message)s')
+      logging.basicConfig(filename=log_file, encoding='utf-8', level=logging.INFO, format='%(message)s')
 
     # Add separator and timestamp to the log file
-    with open(log_file, 'a') as f:
+    with open(log_file, 'a', encoding='utf-8') as f:
       timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
       separator = f"\n\n==================== START OF LOG - {timestamp} ====================\n"
       f.write(separator)
