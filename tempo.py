@@ -31,10 +31,22 @@ DFLT_N_THREADS_MAX = 16
 DFLT_CONFIG_FILE = os.path.join(SCRIPT_DIR, "tempo_config.ini")
 DFLT_LOG_FILE = os.path.join(SCRIPT_DIR, "tempo.log")
 AUD_EXT = ('.mp3', '.m4a', '.m4b', '.wav', '.ogg', '.flac', '.ac3')
-TMP_EXT = '.part'  # ffmpeg writes '<name>.mp3.part'; renamed to '<name>.mp3' on success
+TMP_EXT = '.part'  # ffmpeg writes '<name>.mp3.part'; renamed to '<name>.mp3' on success (also .m4b)
 OVERWRITE_OPTIONS = ("Skip existing files", "Overwrite existing files", "Rename existing files")
 DFLT_OVERWRITE_OPTION = "Skip existing files"  # Skip by default
-DFLT_USE_COMPRESSION_OPTION = False  # No compression by default
+# Encoding presets: Preset1/2 write MP3; Preset3 writes the custom format with the custom options
+PRESETS = ("Preset1: High quality", "Preset2: Compressed", "Preset3: Custom")
+DFLT_PRESET = "Preset2: Compressed"  # Speed-up and compress (e.g. for an MP3 player with little storage)
+OUTPUT_FORMATS = {"MP3": (".mp3", "mp3"), "M4B": (".m4b", "ipod")}  # custom format -> (extension, ffmpeg muxer)
+MP3_QUALITIES = tuple(str(q) for q in range(10))  # LAME VBR -q:a (0: best, 9: smallest)
+AAC_BITRATES = ("32k", "48k", "64k", "96k", "128k", "192k")
+SAMPLE_RATES = ("Keep", "44100", "22050", "16000")
+CHANNELS = ("Keep", "Mono")
+DFLT_CUSTOM_FORMAT = "MP3"
+DFLT_CUSTOM_MP3_QUALITY = "7"
+DFLT_CUSTOM_AAC_BITRATE = "64k"
+DFLT_CUSTOM_SAMPLE_RATE = "22050"
+DFLT_CUSTOM_CHANNELS = "Keep"
 DFLT_PROCESS_CURRENT_FOLDER_ONLY = False # Process subfolders by default
 DFLT_PRESERVE_TIMESTAMPS = True
 DFLT_SHOW_REMAINING_TIME = True  # Remaining time (ETA) on the progress bars
@@ -56,8 +68,30 @@ ETA_TOLERANCE_PCT = 0.05 # interrupt the steady 1 s/s countdown of a shown remai
 # Immutable snapshot of the processing settings, taken when a run starts (plain values, resolved paths)
 ProcessingSettings = namedtuple("ProcessingSettings", (
   "ffmpeg_path", "tempo", "src_dir", "dst_dir", "n_threads", "overwrite_option",
-  "use_compression", "process_current_folder_only", "preserve_timestamps", "show_remaining_time",
-  "keep_cover_art"))
+  "preset", "custom_format", "custom_mp3_quality", "custom_aac_bitrate", "custom_sample_rate", "custom_channels",
+  "process_current_folder_only", "preserve_timestamps", "show_remaining_time", "keep_cover_art"))
+
+
+def output_format(settings):
+  """(extension, ffmpeg muxer) of the outputs: MP3, or the custom format of Preset3."""
+  return OUTPUT_FORMATS[settings.custom_format if settings.preset == PRESETS[2] else "MP3"]
+
+
+def encoding_params(settings):
+  """ffmpeg audio encoding options of the preset."""
+  if settings.preset == PRESETS[0]:  # High quality: LAME VBR ~190 kbps, source sample rate
+    return ["-codec:a", "libmp3lame", "-q:a", "2"]
+  if settings.preset != PRESETS[2]:  # Compressed (the former "Use compression")
+    return ["-codec:a", "libmp3lame", "-q:a", "7", "-ar", "22050"]
+  if settings.custom_format == "M4B":
+    params = ["-codec:a", "aac", "-b:a", settings.custom_aac_bitrate]
+  else:
+    params = ["-codec:a", "libmp3lame", "-q:a", settings.custom_mp3_quality]
+  if settings.custom_sample_rate != "Keep":
+    params += ["-ar", settings.custom_sample_rate]
+  if settings.custom_channels == "Mono":
+    params += ["-ac", "1"]
+  return params
 
 
 # Saved window geometry: "WxH+X+Y" (Tk writes a negative position as "+-1500")
@@ -367,7 +401,12 @@ class AudioProcessor:
     # Pre-define elements\variables (to avoid linter warnings and errors)
     self.run_button = None
     self.overwrite_options = tk.StringVar(value=DFLT_OVERWRITE_OPTION)
-    self.use_compression_var = tk.BooleanVar(value=DFLT_USE_COMPRESSION_OPTION)
+    self.preset_var = tk.StringVar(value=DFLT_PRESET)
+    self.custom_format = tk.StringVar(value=DFLT_CUSTOM_FORMAT)
+    self.custom_mp3_quality = tk.StringVar(value=DFLT_CUSTOM_MP3_QUALITY)
+    self.custom_aac_bitrate = tk.StringVar(value=DFLT_CUSTOM_AAC_BITRATE)
+    self.custom_sample_rate = tk.StringVar(value=DFLT_CUSTOM_SAMPLE_RATE)
+    self.custom_channels = tk.StringVar(value=DFLT_CUSTOM_CHANNELS)
     self.process_current_folder_var = tk.BooleanVar(value=DFLT_PROCESS_CURRENT_FOLDER_ONLY)
     self.show_remaining_time_var = tk.BooleanVar(value=DFLT_SHOW_REMAINING_TIME)
     self.preserve_timestamps = tk.BooleanVar(value=DFLT_PRESERVE_TIMESTAMPS)
@@ -411,7 +450,6 @@ class AudioProcessor:
     self.skipped_files = 0
     self.status_text = None
     self.start_time = None
-    self.use_compression = False
     self.settings = None  # ProcessingSettings of the current run (see snapshot_settings)
     self.ffmpeg_path_note = None  # Set if this run uses an ffmpeg found on PATH
     self.processing_complete = False
@@ -441,6 +479,20 @@ class AudioProcessor:
     # Using this flag for more gracefull shutdown, if closing application while files are still processed
     self.is_shutting_down = False
     self.cancel_requested = False  # Cancel button: this run stops (the app stays open)
+
+
+  def update_preset_fields(self):
+    """Shows the custom options for Preset3: Custom only; MP3 has a VBR quality, M4B (AAC) a bitrate."""
+    if self.preset_var.get() != PRESETS[2]:
+      self.custom_frame.pack_forget()
+      return
+    self.custom_frame.pack(side=tk.LEFT)
+    mp3 = self.custom_format.get() != "M4B"
+    self.quality_label.config(text="Quality (0 best, 9 smallest):" if mp3 else "Bitrate:")
+    self.rate_frame.pack_forget()
+    (self.aac_bitrate_combo if mp3 else self.mp3_quality_combo).pack_forget()
+    (self.mp3_quality_combo if mp3 else self.aac_bitrate_combo).pack(side=tk.LEFT)
+    self.rate_frame.pack(side=tk.LEFT)
 
 
   def resolve_path(self, path_str):
@@ -505,7 +557,18 @@ class AudioProcessor:
     load('src_dir', self.src_dir, section.get)
     load('dst_dir', self.dst_dir, section.get)
     load('n_threads', self.n_threads, section.getint, lambda n: 1 <= n <= DFLT_N_THREADS_MAX)
-    load('use_compression', self.use_compression_var, section.getboolean)
+    # Former "Use compression" checkbox: true/false becomes Preset2/Preset1 (an explicit preset wins)
+    if 'use_compression' in section:
+      try:
+        self.preset_var.set(PRESETS[1] if section.getboolean('use_compression') else PRESETS[0])
+      except ValueError:
+        invalid.append(f"use_compression = {section.get('use_compression', raw=True)}  (using {self.preset_var.get()!r})")
+    load('preset', self.preset_var, section.get, lambda v: v in PRESETS)
+    load('custom_format', self.custom_format, section.get, lambda v: v in OUTPUT_FORMATS)
+    load('custom_mp3_quality', self.custom_mp3_quality, section.get, lambda v: v in MP3_QUALITIES)
+    load('custom_aac_bitrate', self.custom_aac_bitrate, section.get, lambda v: v in AAC_BITRATES)
+    load('custom_sample_rate', self.custom_sample_rate, section.get, lambda v: v in SAMPLE_RATES)
+    load('custom_channels', self.custom_channels, section.get, lambda v: v in CHANNELS)
     load('process_current_folder_only', self.process_current_folder_var, section.getboolean)
     load('overwrite_option', self.overwrite_options, section.get, lambda option: option in OVERWRITE_OPTIONS)
     load('preserve_timestamps', self.preserve_timestamps, section.getboolean)
@@ -576,7 +639,13 @@ class AudioProcessor:
     self.config['DEFAULT']['src_dir'] = self.src_dir.get()
     self.config['DEFAULT']['dst_dir'] = self.dst_dir.get()
     self.config['DEFAULT']['overwrite_option'] = self.overwrite_options.get()
-    self.config['DEFAULT']['use_compression'] = str(self.use_compression_var.get()).lower()
+    self.config['DEFAULT'].pop('use_compression', None)  # Replaced by preset
+    self.config['DEFAULT']['preset'] = self.preset_var.get()
+    self.config['DEFAULT']['custom_format'] = self.custom_format.get()
+    self.config['DEFAULT']['custom_mp3_quality'] = self.custom_mp3_quality.get()
+    self.config['DEFAULT']['custom_aac_bitrate'] = self.custom_aac_bitrate.get()
+    self.config['DEFAULT']['custom_sample_rate'] = self.custom_sample_rate.get()
+    self.config['DEFAULT']['custom_channels'] = self.custom_channels.get()
     self.config['DEFAULT']['process_current_folder_only'] = str(self.process_current_folder_var.get()).lower()
     self.config['DEFAULT']['preserve_timestamps'] = str(self.preserve_timestamps.get())
     self.config['DEFAULT']['show_remaining_time'] = str(self.show_remaining_time_var.get()).lower()
@@ -597,7 +666,7 @@ class AudioProcessor:
     """Creates and arranges GUI elements."""
     # Resizable layout: column 1 (fields, progress bars) takes the extra width, row 7 (status) the extra height
     self.master.columnconfigure(1, weight=1)
-    self.master.rowconfigure(7, weight=1)
+    self.master.rowconfigure(8, weight=1)
     self.master.minsize(640, 400)  # Shrinking further would hide the controls
 
     # Tempo
@@ -634,12 +703,35 @@ class AudioProcessor:
     self.preserve_timestamps_cb = ttk.Checkbutton(file_opts_frame, text="Preserve Original Modification Time", variable=self.preserve_timestamps)
     self.preserve_timestamps_cb.pack(side=tk.LEFT, padx=(20, 0))
 
-    # Compression Checkbox
-    ttk.Checkbutton(self.master, text="Use compression", variable=self.use_compression_var).grid(row=5, column=0, sticky=tk.W, padx=5)
+    # Encoding Preset; Preset3: Custom shows its options next to it
+    ttk.Label(self.master, text="Encoding Preset:").grid(row=5, column=0, sticky=tk.W, padx=5)
+    preset_frame = ttk.Frame(self.master)
+    preset_frame.grid(row=5, column=1, sticky=tk.W)
+    ttk.Combobox(preset_frame, textvariable=self.preset_var, values=PRESETS, state="readonly", width=20).pack(side=tk.LEFT)
+    self.custom_frame = ttk.Frame(preset_frame)
+    ttk.Label(self.custom_frame, text="Format:").pack(side=tk.LEFT, padx=(20, 2))
+    ttk.Combobox(self.custom_frame, textvariable=self.custom_format, values=tuple(OUTPUT_FORMATS), state="readonly",
+                 width=5).pack(side=tk.LEFT)
+    self.quality_label = ttk.Label(self.custom_frame)
+    self.quality_label.pack(side=tk.LEFT, padx=(15, 2))
+    self.mp3_quality_combo = ttk.Combobox(self.custom_frame, textvariable=self.custom_mp3_quality, values=MP3_QUALITIES,
+                                          state="readonly", width=3)
+    self.aac_bitrate_combo = ttk.Combobox(self.custom_frame, textvariable=self.custom_aac_bitrate, values=AAC_BITRATES,
+                                          state="readonly", width=5)
+    self.rate_frame = ttk.Frame(self.custom_frame)  # Packed after the quality/bitrate field
+    ttk.Label(self.rate_frame, text="Sample rate:").pack(side=tk.LEFT, padx=(15, 2))
+    ttk.Combobox(self.rate_frame, textvariable=self.custom_sample_rate, values=SAMPLE_RATES, state="readonly",
+                 width=6).pack(side=tk.LEFT)
+    ttk.Label(self.rate_frame, text="Channels:").pack(side=tk.LEFT, padx=(15, 2))
+    ttk.Combobox(self.rate_frame, textvariable=self.custom_channels, values=CHANNELS, state="readonly",
+                 width=5).pack(side=tk.LEFT)
+    self.preset_var.trace_add("write", lambda *args: self.update_preset_fields())
+    self.custom_format.trace_add("write", lambda *args: self.update_preset_fields())
+    self.update_preset_fields()
 
     # Process Current Folder Only Checkbox
     folder_opts_frame = ttk.Frame(self.master)
-    folder_opts_frame.grid(row=5, column=1, sticky=tk.W, padx=5)
+    folder_opts_frame.grid(row=6, column=1, sticky=tk.W)
     ttk.Checkbutton(folder_opts_frame, text="Keep cover art", variable=self.keep_cover_art).pack(side=tk.LEFT, padx=(0, 20))
     ttk.Checkbutton(folder_opts_frame, text="Process current folder only", variable=self.process_current_folder_var).pack(side=tk.LEFT)
 
@@ -649,7 +741,7 @@ class AudioProcessor:
 
     # Run button
     run_frame = ttk.Frame(self.master)
-    run_frame.grid(row=6, column=1, pady=10)  # Added pady for vertical space
+    run_frame.grid(row=7, column=1, pady=10)  # Added pady for vertical space
     self.run_button = tk.Button(run_frame, text="Run", command=self.start_processing, state=tk.NORMAL, height=2, width=20)
     self.run_button.pack(side=tk.LEFT)
     # Cancel button: enabled while processing (see start_processing/finish_processing)
@@ -658,7 +750,7 @@ class AudioProcessor:
 
     # Create a frame to hold the status_text and scrollbar
     status_frame = ttk.Frame(self.master)
-    status_frame.grid(row=7, column=0, columnspan=2, sticky='nsew', padx=5, pady=5)
+    status_frame.grid(row=8, column=0, columnspan=2, sticky='nsew', padx=5, pady=5)
 
     # Create the status_text widget
     self.status_text = tk.Text(status_frame, height=10, width=165, wrap=tk.WORD, state=tk.DISABLED)
@@ -751,7 +843,7 @@ class AudioProcessor:
 
   #############################################################################
   def resolve_dst_path(self, dst_file_path, relative_path, overwrite_option, claimed):
-    """Resolves the .mp3 output path of a source at scan time (single-threaded, in scan order).
+    """Resolves the output path (.mp3/.m4b) of a source at scan time (single-threaded, in scan order).
     claimed maps real_path_key(output) -> relative path of the source writing it in this run.
     Returns (dst_file_path, outcome, msg); outcome is "process", "skipped" or "error"."""
     other = claimed.get(self.real_path_key(dst_file_path))  # Source already writing this output
@@ -787,14 +879,15 @@ class AudioProcessor:
 
   #############################################################################
   def generate_ffmpeg_command(self, src_file_path, dst_file_path, chapters_file=None, cover_stream=None):
-    """Generates the FFMPEG command with tempo and optional compression.
+    """Generates the FFMPEG command with tempo and the encoding preset.
     chapters_file: FFMETADATA file with the rescaled chapters (see write_scaled_chapters) or None.
     cover_stream: index of the source's cover picture to copy into the output, or None (no picture)."""
     # Convert paths to string and handle potential encoding issues
     src_file_path = str(src_file_path)
-    # Any audio file will be converted to mp3, since we are using libmp3lame codec
+    # Every file is converted to the preset's format (MP3, or M4B with Preset3: Custom)
+    out_ext, muxer = output_format(self.settings)
     base, ext = os.path.splitext(str(dst_file_path))
-    dst_file_path = base + ".mp3" + TMP_EXT  # Temporary file; process_file() renames it on success
+    dst_file_path = base + out_ext + TMP_EXT  # Temporary file; process_file() renames it on success
 
     # Cmd example: ffmpeg.exe -i i.mp3 -codec:a libmp3lame -q:a 7 -ar 22050 -filter:a atempo=1.8 -vn -hide_banner -loglevel error -stats o.mp3 -y
     ffmpeg_command = [
@@ -804,7 +897,7 @@ class AudioProcessor:
       "-filter:a", self.build_atempo_filter(self.settings.tempo),  # tempo audio filter
       "-vn",  # Disable video stream
 #      "-b:a", f"{bit_rate}k",  # Fixed Bit-Rate
-      "-f", "mp3",  # Explicit format: the temporary file name does not end with .mp3
+      "-f", muxer,  # Explicit format: the temporary file name does not end with .mp3/.m4b
       dst_file_path,
       "-y",  # Force overwrite output file
       # To minimize FFmpeg’s output and only show the line with progress updates
@@ -812,16 +905,9 @@ class AudioProcessor:
       "-loglevel", "error",
       "-stats",
     ]
-    # Compression cmd example: "codec:a libmp3lame -q:a 7 -ar 22050"
+    # Encoding options of the preset, e.g. "-codec:a libmp3lame -q:a 7 -ar 22050" (Preset2: Compressed)
     # Full cmd example: ffmpeg.exe -i i.mp3 -codec:a libmp3lame -q:a 7 -ar 22050 -filter:a atempo=1.8 -vn -hide_banner -loglevel error -stats o.mp3 -y
-    if self.settings.use_compression:
-      ffmpeg_compression_params = [
-        "-codec:a", "libmp3lame",  # LAME (Lame Ain't an MP3 Encoder) MP3 encoder wrapper
-        "-q:a", "7",  # quality setting for VBR
-        "-ar", "22050"  # sample rate
-      ]
-      # Insert after "src_file_path" before "-filter:a"
-      ffmpeg_command[4:4] = ffmpeg_compression_params
+    ffmpeg_command[4:4] = encoding_params(self.settings)  # After "src_file_path", before "-filter:a"
     if cover_stream is not None:
       # The first audio stream and the cover picture, copied unchanged (instead of "-vn": no video at all)
       i = ffmpeg_command.index("-vn")
@@ -1071,9 +1157,9 @@ class AudioProcessor:
       logging.debug(file_data["msg"])
       os.makedirs(os.path.dirname(dst_file_path), exist_ok=True)
 
-      # Ensure the destination path has .mp3 extension (as per generate_ffmpeg_command)
+      # The destination has the preset's extension (as per generate_ffmpeg_command)
       base, ext = os.path.splitext(dst_file_path)
-      final_dst_path = base + ".mp3"
+      final_dst_path = base + output_format(self.settings)[0]
       tmp_dst_path = final_dst_path + TMP_EXT  # ffmpeg output (see generate_ffmpeg_command)
 
       # Last line of defence: never let ffmpeg overwrite its own input
@@ -1239,7 +1325,7 @@ class AudioProcessor:
 
           # Resolve the output path now, so two sources never write the same output
           dst_relative_path_base, ext = os.path.splitext(relative_path)
-          dst_file_path = os.path.join(resolved_dst_dir, dst_relative_path_base + '.mp3')
+          dst_file_path = os.path.join(resolved_dst_dir, dst_relative_path_base + output_format(settings)[0])
           dst_file_path, outcome, dst_msg = self.resolve_dst_path(dst_file_path, relative_path, overwrite_option, claimed)
           if outcome == "skipped":
             # Counted as skipped in process_file()
@@ -1326,19 +1412,19 @@ class AudioProcessor:
     for i in range(n_progress_bars):
       # Create index label
       idx_label = ttk.Label(self.master, text=f"{i+1}")
-      idx_label.grid(row=9+i, column=0, sticky=tk.E, padx=5)
+      idx_label.grid(row=10+i, column=0, sticky=tk.E, padx=5)
       self.progress_bars_idx.append(idx_label)
 
       # Create progress bar
       progress_bar = CustomProgressBar(self.master, width=1202, height=20)
-      progress_bar.grid(row=9 + i, column=1, sticky=tk.EW, padx=(0, 5))  # Redrawn on resize
+      progress_bar.grid(row=10 + i, column=1, sticky=tk.EW, padx=(0, 5))  # Redrawn on resize
       self.progress_bars.append(progress_bar)
 
     # Create overall (total) progress bar once; later runs reuse it (no widget pile-up)
     if getattr(self, 'total_progress', None) is None:
-      ttk.Label(self.master, text="Overall progress:").grid(row=8, column=0, sticky=tk.W, padx=5)
+      ttk.Label(self.master, text="Overall progress:").grid(row=9, column=0, sticky=tk.W, padx=5)
       self.total_progress = CustomProgressBar(self.master, use_bold_font=True, width=1202, height=25)
-      self.total_progress.grid(row=8, column=1, pady=10, sticky=tk.EW, padx=(0, 5))  # Place it above progress bars for processed files
+      self.total_progress.grid(row=9, column=1, pady=10, sticky=tk.EW, padx=(0, 5))  # Place it above progress bars for processed files
 
     for progress_bar in self.progress_bars:
       progress_bar.set_progress(0)
@@ -1598,7 +1684,12 @@ class AudioProcessor:
       dst_dir=self.resolve_path(self.dst_dir.get().strip()),
       n_threads=int(self.n_threads.get()),
       overwrite_option=self.overwrite_options.get(),
-      use_compression=bool(self.use_compression_var.get()),
+      preset=self.preset_var.get(),
+      custom_format=self.custom_format.get(),
+      custom_mp3_quality=self.custom_mp3_quality.get(),
+      custom_aac_bitrate=self.custom_aac_bitrate.get(),
+      custom_sample_rate=self.custom_sample_rate.get(),
+      custom_channels=self.custom_channels.get(),
       process_current_folder_only=bool(self.process_current_folder_var.get()),
       preserve_timestamps=bool(self.preserve_timestamps.get()),
       show_remaining_time=bool(self.show_remaining_time_var.get()),

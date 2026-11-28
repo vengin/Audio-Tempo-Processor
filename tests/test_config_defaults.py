@@ -18,7 +18,7 @@ DEFAULTS = {
   "dst_dir": tempo.DFLT_DST_DIR,
   "n_threads": tempo.DFLT_N_THREADS,
   "overwrite_option": tempo.DFLT_OVERWRITE_OPTION,
-  "use_compression": tempo.DFLT_USE_COMPRESSION_OPTION,
+  "preset": tempo.DFLT_PRESET,
   "process_current_folder_only": tempo.DFLT_PROCESS_CURRENT_FOLDER_ONLY,
   "preserve_timestamps": tempo.DFLT_PRESERVE_TIMESTAMPS,
 }
@@ -26,23 +26,23 @@ DEFAULTS = {
 # Valid non-default values (on top of the default test config, which supplies ffmpeg/src/dst paths)
 CUSTOM = dict(
   tempo=1.25, n_threads=3, overwrite_option="Rename existing files",
-  use_compression="true", process_current_folder_only="true", preserve_timestamps="False",
+  preset="Preset3: Custom", process_current_folder_only="true", preserve_timestamps="False",
 )
 CUSTOM_PARSED = dict(
   tempo=1.25, n_threads=3, overwrite_option="Rename existing files",
-  use_compression=True, process_current_folder_only=True, preserve_timestamps=False,
+  preset="Preset3: Custom", process_current_folder_only=True, preserve_timestamps=False,
 )
 
 INVALID_VALUES = [
   ("tempo", "abc"), ("tempo", "0"), ("tempo", "-1"), ("tempo", "2.5"), ("tempo", "nan"),
   ("n_threads", "x"), ("n_threads", "0"), ("n_threads", "99"), ("n_threads", "2.5"),
   ("overwrite_option", "Sometimes"),
-  ("use_compression", "maybe"),
+  ("preset", "Preset9"),
   ("process_current_folder_only", "maybe"),
   ("preserve_timestamps", "maybe"),
 ]
 
-BOOL_KEYS = ["use_compression", "process_current_folder_only", "preserve_timestamps"]
+BOOL_KEYS = ["process_current_folder_only", "preserve_timestamps"]
 BOOL_SPELLINGS = [
   ("true", True), ("True", True), ("yes", True), ("on", True), ("1", True),
   ("false", False), ("False", False), ("no", False), ("off", False), ("0", False),
@@ -58,7 +58,7 @@ def settings(app):
     "dst_dir": app.dst_dir.get(),
     "n_threads": app.n_threads.get(),
     "overwrite_option": app.overwrite_options.get(),
-    "use_compression": app.use_compression_var.get(),
+    "preset": app.preset_var.get(),
     "process_current_folder_only": app.process_current_folder_var.get(),
     "preserve_timestamps": app.preserve_timestamps.get(),
   }
@@ -122,7 +122,7 @@ def test_invalid_value_falls_back_to_default_and_other_keys_still_load(make_app,
 
 
 def test_invalid_keys_are_reported_in_a_single_dialog_and_logged(make_app, caplog):
-  bad = {"tempo": "abc", "n_threads": "x", "use_compression": "maybe", "overwrite_option": "Sometimes"}
+  bad = {"tempo": "abc", "n_threads": "x", "preset": "Preset9", "overwrite_option": "Sometimes"}
   with caplog.at_level(logging.WARNING):
     env = make_app({**CUSTOM, **bad})
 

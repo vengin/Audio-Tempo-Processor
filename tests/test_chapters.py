@@ -50,9 +50,9 @@ def test_get_metadata_info_returns_chapters(env):
   assert chapters == [(0.0, 20.0, "One"), (20.0, 40.0, "Глава=2; #x"), (40.0, 60.5, None)]
 
 
-@pytest.mark.parametrize("compression", ["false", "true"])
-def test_chapters_are_rescaled_to_the_tempo(make_app, tmp_tempdir, compression):
-  env = make_app({"tempo": 2.0, "use_compression": compression})
+@pytest.mark.parametrize("preset", ["Preset1: High quality", "Preset2: Compressed"])
+def test_chapters_are_rescaled_to_the_tempo(make_app, tmp_tempdir, preset):
+  env = make_app({"tempo": 2.0, "preset": preset})
   env.audio("book.m4b", duration=60.5, chapters=CHAPTERS)
   env.run()
   doc = read_output(env.dst / "book.mp3")
@@ -65,8 +65,7 @@ def test_chapters_are_rescaled_to_the_tempo(make_app, tmp_tempdir, compression):
   assert opt(args, "-map_metadata") == "0" and opt(args, "-map_chapters") == "1"
   inputs = [i for i, a in enumerate(args) if a == "-i"]
   assert len(inputs) == 2
-  if compression == "true":  # Output options follow the last input
-    assert args.index("-codec:a") > inputs[1]
+  assert args.index("-codec:a") > inputs[1]  # Output options follow the last input
   assert list(tmp_tempdir.iterdir()) == []  # Chapters file removed
 
 

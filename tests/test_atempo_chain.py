@@ -22,11 +22,11 @@ def atempo_factors(value):
   return [p[len("atempo="):] for p in parts]
 
 
-@pytest.mark.parametrize("use_compression", [False, True])
+@pytest.mark.parametrize("preset", ["Preset1: High quality", "Preset2: Compressed", "Preset3: Custom"])
 @pytest.mark.parametrize("tempo", TEMPOS)
-def test_atempo_chain_factors_in_range_and_product_matches(env, tempo, use_compression):
+def test_atempo_chain_factors_in_range_and_product_matches(env, tempo, preset):
   env.app.tempo.set(tempo)
-  env.app.use_compression_var.set(use_compression)
+  env.app.preset_var.set(preset)
 
   env.app.settings = env.app.snapshot_settings()  # Normally taken by start_processing()
   factors = atempo_factors(filter_value(env.app.generate_ffmpeg_command("in.mp3", "out.mp3")))

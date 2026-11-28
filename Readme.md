@@ -1,6 +1,6 @@
 # Audio Tempo Processor
 
-A Python GUI application for audio files batch processssing, changing their tempo with optional compression to reduce file size. The application uses FFmpeg (and FFprobe) for audio processing in multi-threading mode and supports multiple audio formats. It is most useful for processing podcasts and audiobooks.
+A Python GUI application for audio files batch processssing, changing their tempo and compressing them to reduce file size (or converting them with other quality settings). The application uses FFmpeg (and FFprobe) for audio processing in multi-threading mode and supports multiple audio formats. It is most useful for processing podcasts and audiobooks.
 
 ![Audio Tempo Processor while processing: per-file and overall progress with remaining time](./docs/tempo.png)
 
@@ -8,7 +8,7 @@ A Python GUI application for audio files batch processssing, changing their temp
 
 - Change audio files tempo (with preserving the pitch)
 - Batch processing with multi-threading support
-- Optional audio compression
+- Encoding presets: **Preset1: High quality**, **Preset2: Compressed** (default) and **Preset3: Custom** (MP3 or M4B audiobook output, quality/bitrate, sample rate, mono) (see [Encoding Preset](#encoding-preset))
 - Supports multiple audio formats (MP3, M4A, M4B, WAV, OGG, FLAC, AC3)
 - Dynamic progress tracking for individual files and overall progress, based on processed time feedback from FFMPEG
 - Remaining time for every file being converted and for the whole run (optional, see [Progress and remaining time](#progress-and-remaining-time))
@@ -47,7 +47,7 @@ The configuration includes:
 - Tempo value
 - Number of processing threads
 - Overwrite options
-- Compression settings
+- Encoding preset and the Preset3: Custom options (`preset`, `custom_format`, `custom_mp3_quality`, `custom_aac_bitrate`, `custom_sample_rate`, `custom_channels`). An older config's `use_compression = true`/`false` is taken over as Preset2/Preset1
 - Process current folder only preference
 - Preserve original modification time preference
 - Show remaining time preference
@@ -69,7 +69,7 @@ The configuration is saved when the application is closed. To edit `tempo_config
    - Skip existing files
    - Overwrite existing files
    - Rename existing files
-6. Optionally enable compression, "Keep cover art", "Preserve Original Modification Time" and "Show remaining time"
+6. Select the Encoding Preset (and for Preset3: Custom its options); optionally enable "Keep cover art", "Preserve Original Modification Time" and "Show remaining time"
 7. Click "Run" to start processing
 8. Optionally click "Cancel" to stop the run (see [Cancel](#cancel))
 
@@ -111,7 +111,7 @@ The summary line counts the cancelled files. A later run with "Skip existing fil
   - 1: Normal speed
   - \> 1: Faster playback
 - **Threads**: 1-16 concurrent processing threads
-- **Compression**: Optional audio compression to reduce file size
+- **Encoding Preset**: output format and quality (see [Encoding Preset](#encoding-preset))
 - **Keep cover art**: If checked (default), an embedded cover picture (JPEG or PNG) is copied unchanged into the output. A real video stream is never kept
 - **Process Current Folder Only**: If checked, subdirectories in the source folder are ignored
 - **Preserve Original Modification Time**: If checked, each output file gets the modification time of its source file
@@ -121,9 +121,26 @@ The summary line counts the cancelled files. A later run with "Skip existing fil
   - Overwrite: Replace existing files
   - Rename: Add number suffix to new files
 
+## Encoding Preset
+
+| Preset | Output | ffmpeg encoding options |
+|---|---|---|
+| **Preset1: High quality** | MP3, LAME VBR ~190 kbps, source sample rate | `-codec:a libmp3lame -q:a 2` |
+| **Preset2: Compressed** (default) | MP3, LAME VBR quality 7, 22050 Hz: small files for speech (podcasts, audiobooks) | `-codec:a libmp3lame -q:a 7 -ar 22050` |
+| **Preset3: Custom** | the options shown next to the preset | see below |
+
+Preset3: Custom options:
+- **Format**: **MP3**, or **M4B** (AAC in an MP4 container; the audiobook format: players show the chapters and remember the position). The output files get the `.mp3` or `.m4b` extension
+- **Quality** (MP3): LAME VBR quality `-q:a`, 0 (best, ~245 kbps) to 9 (smallest, ~65 kbps)
+- **Bitrate** (M4B): AAC bitrate `-b:a`, 32k to 192k
+- **Sample rate**: Keep (the source's), 44100, 22050 or 16000 Hz (`-ar`)
+- **Channels**: Keep, or Mono (`-ac 1`): about half the size for speech
+
+Chapters and the cover art are kept in both formats.
+
 ## FFMPEG parameters
 
-The FFMPEG command used for **tempo (without compression)** is the following:
+The FFMPEG command used for **tempo** is the following (the encoding options of the preset are added after the input):
    ```
    # Cmd example: ffmpeg.exe -i i.mp3 -codec:a libmp3lame -q:a 7 -ar 22050 -filter:a atempo=1.8 -vn -hide_banner -loglevel error -stats o.mp3 -y
   ffmpeg_command = [
@@ -131,7 +148,7 @@ The FFMPEG command used for **tempo (without compression)** is the following:
     "-i", src_file_path,  # input file
     "-filter:a", self.build_atempo_filter(self.tempo.get()),  # tempo audio filter
     "-vn",  # Disable video stream
-    "-f", "mp3",  # Explicit format (the temporary output name does not end with .mp3)
+    "-f", "mp3",  # Explicit format (the temporary output name does not end with .mp3); "ipod" for M4B
     dst_file_path + ".part",  # temporary output file
     "-y",  # Force overwrite output file
     # To minimize FFmpeg’s output and only show the line with progress updates
@@ -140,7 +157,7 @@ The FFMPEG command used for **tempo (without compression)** is the following:
     "-stats",
   ]
   ```
-ffmpeg writes into a temporary `<name>.mp3.part` file in the destination folder, which is renamed to `<name>.mp3` only when ffmpeg succeeds (exit code 0). A failed or interrupted conversion leaves no partial `.mp3` behind, so "Skip existing files" never skips it on the next run.
+ffmpeg writes into a temporary `<name>.mp3.part` (or `<name>.m4b.part`) file in the destination folder, which is renamed to `<name>.mp3` only when ffmpeg succeeds (exit code 0). A failed or interrupted conversion leaves no partial output behind, so "Skip existing files" never skips it on the next run.
 
 **Chapters** keep their source times in ffmpeg's output, so with a tempo other than 1 they would no longer match the audio. The application therefore writes the chapters with their times divided by the tempo into a temporary FFMETADATA file and passes it to ffmpeg as a second input (`-i chapters.txt -map_metadata 0 -map_chapters 1`); the other metadata (title, artist, cover...) comes from the source. The temporary file is always removed.
 
@@ -148,18 +165,6 @@ With **Keep cover art**, a source with an embedded cover picture (an `attached_p
 
 FFmpeg's `atempo` filter only accepts factors between 0.5 and 2.0, so tempos below 0.5 are built as a chain of `atempo` filters whose product is the requested tempo (e.g. 0.3 -> `atempo=0.5,atempo=0.6`).
 
-When **Compression** is enabled, additional parameters are added:
-  ```
-  # Compression cmd example: "codec:a libmp3lame -q:a 7 -ar 22050"
-  # Full cmd example: ffmpeg.exe -i i.mp3 -codec:a libmp3lame -q:a 7 -ar 22050 -filter:a atempo=1.8 -vn -hide_banner -loglevel error -stats o.mp3 -y
-  if self.use_compression_var.get():
-    ffmpeg_compression_params = [
-      "-codec:a", "libmp3lame",  # LAME (Lame Ain't an MP3 Encoder) MP3 encoder wrapper
-      "-q:a", "7",  # quality setting for VBR
-      "-ar", "22050"  # sample rate
-    ]
-    # Insert after "src_file_path" before "-filter:a"
-  ```
 ## Logging
 
 The application logs processing details and errors to `tempo.log` file ('INFO' or 'DEBUG' modes). The log file is written in UTF-8, so non-ASCII (e.g. Cyrillic) file names appear as they are.

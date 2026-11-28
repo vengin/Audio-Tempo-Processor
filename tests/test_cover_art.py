@@ -29,9 +29,9 @@ def test_get_metadata_info_finds_the_cover(env, spec, cover):
   assert (seconds, ok, chapters, cover_stream) == (5, True, [], cover)
 
 
-@pytest.mark.parametrize("compression", ["false", "true"])
-def test_cover_is_copied_into_the_output(make_app, compression):
-  env = make_app({"use_compression": compression})
+@pytest.mark.parametrize("preset", ["Preset1: High quality", "Preset2: Compressed"])
+def test_cover_is_copied_into_the_output(make_app, preset):
+  env = make_app({"preset": preset})
   env.audio("book.m4b", duration=60, cover="mjpeg", chapters=[[0, 30, "One"], [30, 60, "Two"]])
   env.run()
   doc = read_output(env.dst / "book.mp3")

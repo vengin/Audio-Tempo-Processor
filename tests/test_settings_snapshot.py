@@ -8,7 +8,7 @@ import tkinter as tk
 from conftest import read_output
 
 SETTINGS_VARS = ("ffmpeg_path", "tempo", "src_dir", "dst_dir", "n_threads", "overwrite_options",
-                 "use_compression_var", "process_current_folder_var", "preserve_timestamps")
+                 "preset_var", "process_current_folder_var", "preserve_timestamps")
 
 
 def spy_variable_gets(env, monkeypatch):
@@ -31,7 +31,7 @@ def spy_variable_gets(env, monkeypatch):
 
 
 def test_workers_do_not_read_tk_variables(make_app, monkeypatch):
-  env = make_app({"use_compression": "true", "preserve_timestamps": "True"})
+  env = make_app({"preset": "Preset2: Compressed", "preserve_timestamps": "True"})
   for name in ("a_1.mp3", "b_2.mp3", "c_3.flac", "d_4.mp3"):
     env.audio(name)
   calls = spy_variable_gets(env, monkeypatch)
@@ -43,7 +43,7 @@ def test_workers_do_not_read_tk_variables(make_app, monkeypatch):
 
 
 def test_changes_during_run_do_not_affect_remaining_files(make_app, tmp_path):
-  env = make_app({"n_threads": 1, "use_compression": "false"})
+  env = make_app({"n_threads": 1, "preset": "Preset1: High quality"})
   names = ("a_1.mp3", "b_2.mp3", "c_3.mp3")
   for name in names:
     env.audio(name, steps=3, step_delay=0.05)
@@ -60,7 +60,7 @@ def test_changes_during_run_do_not_affect_remaining_files(make_app, tmp_path):
     app.tempo.set(1.0)
     app.dst_dir.set(str(other_dst))
     app.overwrite_options.set("Overwrite existing files")
-    app.use_compression_var.set(True)
+    app.preset_var.set("Preset2: Compressed")
     app.preserve_timestamps.set(False)
     app.ffmpeg_path.set(str(tmp_path / "missing" / "ffmpeg.exe"))
 
@@ -75,7 +75,7 @@ def test_changes_during_run_do_not_affect_remaining_files(make_app, tmp_path):
     out = read_output(env.dst / (os.path.splitext(name)[0] + ".mp3"))
     assert out["complete"], (name, status)
     assert out["tempo"] == 2.0, (name, out)
-    assert "-codec:a" not in out["args"], (name, out["args"])
+    assert "-ar" not in out["args"], (name, out["args"])  # Preset1: no resampling
 
 
 def test_changes_during_scan_do_not_affect_remaining_files(make_app, monkeypatch, tmp_path):
@@ -93,7 +93,7 @@ def test_changes_during_scan_do_not_affect_remaining_files(make_app, monkeypatch
     # The user edits the fields while the scan is still running
     app.tempo.set(1.0)
     app.dst_dir.set(str(other_dst))
-    app.use_compression_var.set(True)
+    app.preset_var.set("Preset2: Compressed")
     return result
 
   monkeypatch.setattr(app, "get_metadata_info", probe)
@@ -106,4 +106,4 @@ def test_changes_during_scan_do_not_affect_remaining_files(make_app, monkeypatch
     assert app.file_info[name]["duration"] == 2.0, (name, app.file_info[name])
     out = read_output(env.dst / name)
     assert out["tempo"] == 2.0, (name, out)
-    assert "-codec:a" not in out["args"], (name, out["args"])
+    assert "-ar" not in out["args"], (name, out["args"])  # Preset1: no resampling

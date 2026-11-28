@@ -203,7 +203,7 @@ def make_app(tmp_path, monkeypatch, fake_bin):
     if config is not False:
       values = dict(
         ffmpeg_path=fake_bin, tempo=2.0, src_dir=str(src), dst_dir=str(dst), n_threads=2,
-        overwrite_option="Skip existing files", use_compression="false",
+        overwrite_option="Skip existing files", preset="Preset1: High quality",
         process_current_folder_only="false", preserve_timestamps="True",
       )
       values.update(config or {})
