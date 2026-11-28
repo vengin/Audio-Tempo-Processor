@@ -386,6 +386,8 @@ class AudioProcessor:
     self.total_dst_sz = 0  # Output size of successfully converted files (compression ratio)
     self.total_src_sz = 0  # Source size of successfully converted files (compression ratio)
     self.error_files = 0
+    self.error_reasons = {}  # relative path -> why it failed (one line), see set_error_reason()
+    self.failed_files = []  # (relative path, reason) of the failed files, listed by finish_processing()
     self.skipped_files = 0
     self.status_text = None
     self.start_time = None
@@ -855,6 +857,7 @@ class AudioProcessor:
           msg += f": {last_msg_line}"
         logging.error(msg)
         self.post_status(msg)
+        self.set_error_reason(relative_path, msg)
       stderr_thread.join()
     return return_code
 
@@ -975,6 +978,7 @@ class AudioProcessor:
       if file_data["errored"]:
         if file_data.get("error_msg"):
           self.post_status(file_data["error_msg"])
+        self.set_error_reason(relative_path, file_data.get("reason") or file_data.get("error_msg"))
         self.post_bar(progress_bar, f"Error: {relative_path}", 100)
         outcome = "error"
         return  # Do not process errored files
@@ -1008,6 +1012,7 @@ class AudioProcessor:
         msg = f"Error processing {relative_path}: output file would overwrite the source file"
         logging.error(msg)
         self.post_status(msg)
+        self.set_error_reason(relative_path, msg)
         self.post_bar(progress_bar, f"Error: {relative_path}", 100)
         outcome = "error"
         return
@@ -1076,6 +1081,7 @@ class AudioProcessor:
       msg = f"Error processing {relative_path}: {e}"
       logging.exception(msg)
       self.post_status(msg)
+      self.set_error_reason(relative_path, msg)
       outcome = "error"  # Also if the failure happened after a successful conversion
       # Do not re-raise: one bad file must not stop the worker
     finally:
@@ -1111,7 +1117,20 @@ class AudioProcessor:
           self.skipped_files += 1
         elif outcome == "error":
           self.error_files += 1
+          self.failed_files.append((relative_path, self.error_reasons.get(relative_path, "unknown error")))
       self.gui_queue.put(("file_done",))  # Main thread updates the total progress
+
+
+  #############################################################################
+  def set_error_reason(self, relative_path, msg):
+    """Records why a file failed (any thread), for the failed files list (see finish_processing).
+    The "Error processing <file>: " prefix of msg is dropped: the list shows the file name anyway."""
+    prefix = f"Error processing {relative_path}: "
+    reason = (msg or "unknown error").strip()
+    if reason.startswith(prefix):
+      reason = reason[len(prefix):]
+    with self.processed_files_lock:
+      self.error_reasons[relative_path] = reason.splitlines()[0] if reason else "unknown error"
 
 
   #############################################################################
@@ -1180,7 +1199,8 @@ class AudioProcessor:
               msg=f"Could not get audio file metadata for {full_path}. Marking as errored."
               logging.error(msg)
               # Reported and counted as error in process_file() (scan status lines get replaced)
-              self.file_info[relative_path] = {"duration": 0, "skipped": False, "errored": True, "error_msg": msg}
+              self.file_info[relative_path] = {"duration": 0, "skipped": False, "errored": True, "error_msg": msg,
+                                               "reason": "ffprobe could not read the file"}
 
           # Update the status_text every second, replacing text (instead of adding new lines)
           current_time = time.time()
@@ -1461,6 +1481,8 @@ class AudioProcessor:
     self.successfully_converted_files = 0
     self.skipped_files = 0
     self.error_files = 0
+    self.error_reasons = {}
+    self.failed_files = []
     self.processed_files_set.clear()
     with self.processed_seconds_arr_lock:
       self.processed_seconds_arr.clear()  # Per-run progress, drop previous run's seconds
@@ -1571,6 +1593,12 @@ class AudioProcessor:
     # Display message
     self.update_status("\n" + msg)
     logging.info(msg)
+    # Failed files, one line each with the reason (in name order)
+    if self.failed_files:
+      lines = [f"Failed files ({len(self.failed_files)}):"]
+      lines += [f"  {path}: {reason}" for path, reason in sorted(self.failed_files)]
+      self.update_status("\n".join(lines))
+      logging.info("\n".join(lines))
     self.run_button.config(state=tk.NORMAL)
     self.cancel_button.config(state=tk.DISABLED)
     self.show_remaining_time_cb.state(["!disabled"])
