@@ -2,17 +2,23 @@
 
 A Python GUI application for audio files batch processssing, changing their tempo with optional compression to reduce file size. The application uses FFmpeg (and FFprobe) for audio processing in multi-threading mode and supports multiple audio formats. It is most useful for processing podcasts and audiobooks.
 
-![Audio Tempo Changer Screenshot](./docs/tempo.png)
+![Audio Tempo Processor while processing: per-file and overall progress with remaining time](./docs/tempo.png)
 
 ## Features
 
 - Change audio files tempo (with preserving the pitch)
 - Batch processing with multi-threading support
 - Optional audio compression
-- Supports multiple audio formats (MP3, M4A, M4B, WAV, OGG, FLAC)
+- Supports multiple audio formats (MP3, M4A, M4B, WAV, OGG, FLAC, AC3)
 - Dynamic progress tracking for individual files and overall progress, based on processed time feedback from FFMPEG
+- Remaining time for every file being converted and for the whole run (optional, see [Progress and remaining time](#progress-and-remaining-time))
+- **Cancel** button: stops the run, keeps the finished files (see [Cancel](#cancel))
+- Chapters (e.g. in M4B audiobooks) are kept and their times rescaled to the new tempo
+- Optional preserving of the original modification time
 - Configurable file overwrite behavior (Skip/Overwrite/Rename)
 - Optional processing of the current folder only (skipping subfolders)
+- Unicode (e.g. Cyrillic) file names, also in the log file (UTF-8)
+- Resizable window
 - Settings persistence between sessions (saves its configuration in config file)
 
 ## Requirements
@@ -34,13 +40,17 @@ A Python GUI application for audio files batch processssing, changing their temp
 The application saves its configuration in `tempo_config.ini`. This file is always resolved relative to the directory where the script is located.
 
 The configuration includes:
-- **FFmpeg path**: This must be an **absolute path** to the FFmpeg executable.
+- **FFmpeg path**: This must be an **absolute path** to the FFmpeg executable. If there is no ffmpeg at this path, an ffmpeg found on the `PATH` (with ffprobe next to it) is used instead, and the status window says so.
 - Last used input (source) and output (destination) directories
 - Tempo value
 - Number of processing threads
 - Overwrite options
 - Compression settings
 - Process current folder only preference
+- Preserve original modification time preference
+- Show remaining time preference
+
+The configuration is saved when the application is closed. To edit `tempo_config.ini` by hand (e.g. the FFmpeg path, which has no field in the window), close the application first; otherwise it writes its own values back when it closes.
 
 ## Usage
 
@@ -50,13 +60,33 @@ The configuration includes:
    - Relative paths are resolved starting from the directory where the script itself is located.
    - The source folder must exist and a destination folder is required; it must differ from the source folder (source files are never overwritten). A destination inside the source folder is excluded from scanning.
 3. Adjust tempo value (0-2, where 1 is normal speed)
-4. Choose number of processing threads (1-DFLT_N_THREADS_MAX)
+4. Choose number of processing threads (1-16)
 5. Select file overwrite behavior:
    - Skip existing files
    - Overwrite existing files
    - Rename existing files
-6. Optionally enable compression
+6. Optionally enable compression, "Preserve Original Modification Time" and "Show remaining time"
 7. Click "Run" to start processing
+8. Optionally click "Cancel" to stop the run (see [Cancel](#cancel))
+
+The settings are taken when "Run" is clicked: changing them during a run affects the next run only ("Show remaining time" is locked until the run ends).
+
+## Progress and remaining time
+
+Each thread has its own progress bar showing the file it converts; the overall progress bar shows the progress of the whole run (by audio duration) and the number of finished files.
+
+With **Show remaining time** enabled (default), every progress bar shows the remaining time at its right edge: the time until that file is finished, and on the overall bar the time until the whole run is finished. The times are estimated from the measured conversion speed and take into account that files speed up when other files finish and that waiting files start later. They appear a few seconds after the start (once the speed is measured) and count down steadily. With the option disabled, nothing is calculated.
+
+## Cancel
+
+The **Cancel** button (next to "Run") is enabled while processing. After confirmation:
+- finished files are kept;
+- files being converted are stopped and their unfinished outputs deleted (their progress bars turn red: "Cancelled: ...");
+- waiting files are not started.
+
+The summary line counts the cancelled files. A later run with "Skip existing files" continues with the files that were not finished. Closing the window during processing also stops the conversions and deletes their unfinished outputs (without asking).
+
+![Audio Tempo Processor after Cancel: stopped files in red, finished files kept](./docs/tempo_cancelled.png)
 
 ## Processing Options
 
@@ -64,9 +94,11 @@ The configuration includes:
   - < 1: Slower playback
   - 1: Normal speed
   - \> 1: Faster playback
-- **Threads**: 1-DFLT_N_THREADS_MAX concurrent processing threads
+- **Threads**: 1-16 concurrent processing threads
 - **Compression**: Optional audio compression to reduce file size
 - **Process Current Folder Only**: If checked, subdirectories in the source folder are ignored
+- **Preserve Original Modification Time**: If checked, each output file gets the modification time of its source file
+- **Show remaining time**: If checked (default), the progress bars show the remaining time (see [Progress and remaining time](#progress-and-remaining-time))
 - **Overwrite Options**:
   - Skip: Preserve existing files
   - Overwrite: Replace existing files
@@ -93,6 +125,8 @@ The FFMPEG command used for **tempo (without compression)** is the following:
   ```
 ffmpeg writes into a temporary `<name>.mp3.part` file in the destination folder, which is renamed to `<name>.mp3` only when ffmpeg succeeds (exit code 0). A failed or interrupted conversion leaves no partial `.mp3` behind, so "Skip existing files" never skips it on the next run.
 
+**Chapters** keep their source times in ffmpeg's output, so with a tempo other than 1 they would no longer match the audio. The application therefore writes the chapters with their times divided by the tempo into a temporary FFMETADATA file and passes it to ffmpeg as a second input (`-i chapters.txt -map_metadata 0 -map_chapters 1`); the other metadata (title, artist, cover...) comes from the source. The temporary file is always removed.
+
 FFmpeg's `atempo` filter only accepts factors between 0.5 and 2.0, so tempos below 0.5 are built as a chain of `atempo` filters whose product is the requested tempo (e.g. 0.3 -> `atempo=0.5,atempo=0.6`).
 
 When **Compression** is enabled, additional parameters are added:
@@ -109,4 +143,4 @@ When **Compression** is enabled, additional parameters are added:
   ```
 ## Logging
 
-The application logs processing details and errors to `tempo.log` file ('INFO' or 'DEBUG' modes).
+The application logs processing details and errors to `tempo.log` file ('INFO' or 'DEBUG' modes). The log file is written in UTF-8, so non-ASCII (e.g. Cyrillic) file names appear as they are.
