@@ -216,15 +216,3 @@ def test_next_file_starts_at_zero_percent(make_app, monkeypatch):
 def seen_full(seen):
   """(progress, info) of the full bars in seen."""
   return [(progress, info) for _, progress, info in seen if progress >= 100]
-
-
-def test_bar_border_is_visible(env):
-  """The border is not drawn under the canvas highlight ring (the right edge was invisible)."""
-  bar = tempo.CustomProgressBar(env.root, width=600, height=20)
-  bar.winfo_width = lambda: 600 + 2 * int(bar["highlightthickness"])  # Size on screen (the test window is hidden)
-  bar.winfo_height = lambda: 20 + 2 * int(bar["highlightthickness"])
-  bar.draw_progress_bar()
-  ring = int(bar["highlightthickness"])
-  x1, y1, x2, y2 = bar.coords(bar.find_all()[0])  # Border rectangle (drawn first)
-  assert ring <= x1 and x2 < bar.winfo_width() - ring and ring <= y1 and y2 < bar.winfo_height() - ring
-

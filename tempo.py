@@ -213,7 +213,6 @@ class CustomProgressBar(tk.Canvas):
   Inherits from tkinter Canvas widget.
   """
   def __init__(self, master, use_bold_font=False, *args, **kwargs):
-    kwargs.setdefault("highlightthickness", 0)  # No focus ring: it covered the bar's right border
     super().__init__(master, *args, **kwargs)
     self.progress_var = tk.DoubleVar()
     self.filename_var = tk.StringVar()
