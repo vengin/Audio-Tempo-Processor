@@ -45,7 +45,7 @@ def test_write_scaled_chapters(tmp_tempdir):
 
 def test_get_metadata_info_returns_chapters(env):
   f = env.audio("a.m4b", duration=60.5, chapters=CHAPTERS)
-  seconds, ok, chapters = env.app.get_metadata_info(env.fake_ffmpeg, str(f))
+  seconds, ok, chapters, cover = env.app.get_metadata_info(env.fake_ffmpeg, str(f))
   assert (seconds, ok) == (60, True)
   assert chapters == [(0.0, 20.0, "One"), (20.0, 40.0, "Глава=2; #x"), (40.0, 60.5, None)]
 

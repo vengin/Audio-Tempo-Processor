@@ -37,6 +37,8 @@ DFLT_USE_COMPRESSION_OPTION = False  # No compression by default
 DFLT_PROCESS_CURRENT_FOLDER_ONLY = False # Process subfolders by default
 DFLT_PRESERVE_TIMESTAMPS = True
 DFLT_SHOW_REMAINING_TIME = True  # Remaining time (ETA) on the progress bars
+DFLT_KEEP_COVER_ART = True  # Copy an embedded cover picture into the output
+COVER_CODECS = ("mjpeg", "png")  # Cover pictures an MP3 (ID3 APIC frame) can hold
 GUI_TIMEOUT = 0.3 # in seconds
 FILL_COLOR = "#A8D8A8"  # Progress bar fill (green)
 CANCELLED_FILL_COLOR = "#FF9999"  # Progress bar fill of a file stopped by Cancel (red)
@@ -53,7 +55,8 @@ ETA_TOLERANCE_PCT = 0.05 # interrupt the steady 1 s/s countdown of a shown remai
 # Immutable snapshot of the processing settings, taken when a run starts (plain values, resolved paths)
 ProcessingSettings = namedtuple("ProcessingSettings", (
   "ffmpeg_path", "tempo", "src_dir", "dst_dir", "n_threads", "overwrite_option",
-  "use_compression", "process_current_folder_only", "preserve_timestamps", "show_remaining_time"))
+  "use_compression", "process_current_folder_only", "preserve_timestamps", "show_remaining_time",
+  "keep_cover_art"))
 
 
 def ffprobe_path_for(ffmpeg_path):
@@ -74,6 +77,19 @@ def ffmeta_escape(text):
   for ch in ("\\", "=", ";", "#", "\n"):
     text = text.replace(ch, "\\" + ch)
   return text
+
+
+def find_cover_stream(ffprobe_streams):
+  """Index of the first embedded cover picture (attached_pic) an MP3 can hold, or None.
+  A real video stream (e.g. of a music video) is not a cover."""
+  for stream in ffprobe_streams:
+    try:
+      if (stream.get("codec_type") == "video" and (stream.get("disposition") or {}).get("attached_pic") == 1
+          and stream.get("codec_name") in COVER_CODECS):
+        return int(stream["index"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+      continue  # Unusable stream entry: no cover from it
+  return None
 
 
 def parse_chapters(ffprobe_chapters):
@@ -337,6 +353,7 @@ class AudioProcessor:
     self.process_current_folder_var = tk.BooleanVar(value=DFLT_PROCESS_CURRENT_FOLDER_ONLY)
     self.show_remaining_time_var = tk.BooleanVar(value=DFLT_SHOW_REMAINING_TIME)
     self.preserve_timestamps = tk.BooleanVar(value=DFLT_PRESERVE_TIMESTAMPS)
+    self.keep_cover_art = tk.BooleanVar(value=DFLT_KEEP_COVER_ART)
 
     # Initialize GUI variables with defaults (load_config() overrides them with config values)
     self.ffmpeg_path = tk.StringVar(value=DFLT_FFMPEG_PATH)
@@ -470,6 +487,7 @@ class AudioProcessor:
     load('overwrite_option', self.overwrite_options, section.get, lambda option: option in OVERWRITE_OPTIONS)
     load('preserve_timestamps', self.preserve_timestamps, section.getboolean)
     load('show_remaining_time', self.show_remaining_time_var, section.getboolean)
+    load('keep_cover_art', self.keep_cover_art, section.getboolean)
 
     if invalid:
       msg = "Invalid values in the config file (defaults used instead):\n" + "\n".join(invalid)
@@ -495,6 +513,7 @@ class AudioProcessor:
     self.config['DEFAULT']['process_current_folder_only'] = str(self.process_current_folder_var.get()).lower()
     self.config['DEFAULT']['preserve_timestamps'] = str(self.preserve_timestamps.get())
     self.config['DEFAULT']['show_remaining_time'] = str(self.show_remaining_time_var.get()).lower()
+    self.config['DEFAULT']['keep_cover_art'] = str(self.keep_cover_art.get()).lower()
     try:
       with open(DFLT_CONFIG_FILE, 'w') as configfile:
         self.config.write(configfile)
@@ -550,6 +569,7 @@ class AudioProcessor:
     # Process Current Folder Only Checkbox
     folder_opts_frame = ttk.Frame(self.master)
     folder_opts_frame.grid(row=5, column=1, sticky=tk.W, padx=5)
+    ttk.Checkbutton(folder_opts_frame, text="Keep cover art", variable=self.keep_cover_art).pack(side=tk.LEFT, padx=(0, 20))
     ttk.Checkbutton(folder_opts_frame, text="Process current folder only", variable=self.process_current_folder_var).pack(side=tk.LEFT)
 
     # Remaining time on the progress bars; off: not calculated at all. Fixed while processing (see start_processing)
@@ -620,18 +640,19 @@ class AudioProcessor:
 
   #############################################################################
   def get_metadata_info(self, ffmpeg_path, src_file_path):
-    """Gets audio file metadata using FFPROBE. Returns (duration in seconds, success, chapters);
-    chapters is a list of (start_seconds, end_seconds, title or None), see parse_chapters()."""
+    """Gets audio file metadata using FFPROBE. Returns (duration in seconds, success, chapters, cover);
+    chapters is a list of (start_seconds, end_seconds, title or None), see parse_chapters();
+    cover is the stream index of an embedded cover picture an MP3 can hold, or None."""
     try:
       # Derive ffprobe_path from ffmpeg_path
       ffprobe_path = ffprobe_path_for(ffmpeg_path)
       if not os.path.exists(ffprobe_path):
         logging.error(f"FFPROBE not found at: {ffprobe_path}")
-        return None, False, []
+        return None, False, [], None
 
       ffprobe_cmd = [
         ffprobe_path, '-v', 'error',
-        '-show_entries', 'format=duration',
+        '-show_entries', 'format=duration:stream=index,codec_type,codec_name:stream_disposition=attached_pic',
         '-show_chapters',
         '-of', 'json',
         src_file_path
@@ -645,15 +666,16 @@ class AudioProcessor:
       except (KeyError, TypeError, ValueError) as e:  # Unusable chapters must not fail the file
         logging.warning(f"Ignoring unreadable chapters of {src_file_path}: {e}")
         chapters = []
+      cover = find_cover_stream(info.get('streams') or [])
 
     except subprocess.CalledProcessError as e:
       logging.error(f"FFPROBE error for {src_file_path}: {e.stderr}")
-      return None, False, []
+      return None, False, [], None
     except Exception as e:
       logging.error(f"Error getting Tag info from {src_file_path}: {e}")
-      return None, False, []
+      return None, False, [], None
 
-    return total_seconds, True, chapters
+    return total_seconds, True, chapters, cover
 
 
   #############################################################################
@@ -693,9 +715,10 @@ class AudioProcessor:
 
 
   #############################################################################
-  def generate_ffmpeg_command(self, src_file_path, dst_file_path, chapters_file=None):
+  def generate_ffmpeg_command(self, src_file_path, dst_file_path, chapters_file=None, cover_stream=None):
     """Generates the FFMPEG command with tempo and optional compression.
-    chapters_file: FFMETADATA file with the rescaled chapters (see write_scaled_chapters) or None."""
+    chapters_file: FFMETADATA file with the rescaled chapters (see write_scaled_chapters) or None.
+    cover_stream: index of the source's cover picture to copy into the output, or None (no picture)."""
     # Convert paths to string and handle potential encoding issues
     src_file_path = str(src_file_path)
     # Any audio file will be converted to mp3, since we are using libmp3lame codec
@@ -728,6 +751,10 @@ class AudioProcessor:
       ]
       # Insert after "src_file_path" before "-filter:a"
       ffmpeg_command[4:4] = ffmpeg_compression_params
+    if cover_stream is not None:
+      # The first audio stream and the cover picture, copied unchanged (instead of "-vn": no video at all)
+      i = ffmpeg_command.index("-vn")
+      ffmpeg_command[i:i + 1] = ["-map", "0:a:0", "-map", f"0:{cover_stream}", "-c:v", "copy"]
     if chapters_file:
       # Second input: tags still come from the source, chapters (rescaled to the tempo) from the file.
       # Inserted right after the source: it must precede the output options (incl. compression).
@@ -997,7 +1024,8 @@ class AudioProcessor:
         chapters_file = write_scaled_chapters(file_data["chapters"], self.settings.tempo)
 
       # Generate ffmpeg command with tempo and optional compression
-      ffmpeg_command = self.generate_ffmpeg_command(src_file_path, dst_file_path, chapters_file)
+      cover_stream = file_data.get("cover") if self.settings.keep_cover_art else None
+      ffmpeg_command = self.generate_ffmpeg_command(src_file_path, dst_file_path, chapters_file, cover_stream)
       if self.stopping():
         return  # Never start ffmpeg while closing or cancelled
       # Start FFMPEG process for each file (n_threads); only stderr (progress) is read
@@ -1135,11 +1163,11 @@ class AudioProcessor:
           else:
             claimed[self.real_path_key(dst_file_path)] = relative_path
             # Get audio file metadata and calculate size
-            duration, success, chapters = self.get_metadata_info(settings.ffmpeg_path, full_path)
+            duration, success, chapters, cover = self.get_metadata_info(settings.ffmpeg_path, full_path)
             if success:
               duration_tempo = duration/settings.tempo
               self.file_info[relative_path] = {"duration": duration_tempo, "skipped": False, "errored": False,
-                "dst": dst_file_path, "msg": dst_msg, "chapters": chapters,
+                "dst": dst_file_path, "msg": dst_msg, "chapters": chapters, "cover": cover,
                 "replace_existing": overwrite_option == "Overwrite existing files"}
               # logging.debug(f"{relative_path}: dst_est_sz_kbt={dst_est_sz_kbt}")
               dst_seconds = int(duration_tempo)
@@ -1483,6 +1511,7 @@ class AudioProcessor:
       process_current_folder_only=bool(self.process_current_folder_var.get()),
       preserve_timestamps=bool(self.preserve_timestamps.get()),
       show_remaining_time=bool(self.show_remaining_time_var.get()),
+      keep_cover_art=bool(self.keep_cover_art.get()),
     )
 
 

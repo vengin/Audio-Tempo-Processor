@@ -14,6 +14,7 @@ A Python GUI application for audio files batch processssing, changing their temp
 - Remaining time for every file being converted and for the whole run (optional, see [Progress and remaining time](#progress-and-remaining-time))
 - **Cancel** button: stops the run, keeps the finished files (see [Cancel](#cancel))
 - Chapters (e.g. in M4B audiobooks) are kept and their times rescaled to the new tempo
+- Optional keeping of the embedded cover art (on by default)
 - Optional preserving of the original modification time
 - Configurable file overwrite behavior (Skip/Overwrite/Rename)
 - Optional processing of the current folder only (skipping subfolders)
@@ -49,6 +50,7 @@ The configuration includes:
 - Process current folder only preference
 - Preserve original modification time preference
 - Show remaining time preference
+- Keep cover art preference (`keep_cover_art`)
 
 The configuration is saved when the application is closed. To edit `tempo_config.ini` by hand (e.g. the FFmpeg path, which has no field in the window), close the application first; otherwise it writes its own values back when it closes.
 
@@ -65,7 +67,7 @@ The configuration is saved when the application is closed. To edit `tempo_config
    - Skip existing files
    - Overwrite existing files
    - Rename existing files
-6. Optionally enable compression, "Preserve Original Modification Time" and "Show remaining time"
+6. Optionally enable compression, "Keep cover art", "Preserve Original Modification Time" and "Show remaining time"
 7. Click "Run" to start processing
 8. Optionally click "Cancel" to stop the run (see [Cancel](#cancel))
 
@@ -96,6 +98,7 @@ The summary line counts the cancelled files. A later run with "Skip existing fil
   - \> 1: Faster playback
 - **Threads**: 1-16 concurrent processing threads
 - **Compression**: Optional audio compression to reduce file size
+- **Keep cover art**: If checked (default), an embedded cover picture (JPEG or PNG) is copied unchanged into the output. A real video stream is never kept
 - **Process Current Folder Only**: If checked, subdirectories in the source folder are ignored
 - **Preserve Original Modification Time**: If checked, each output file gets the modification time of its source file
 - **Show remaining time**: If checked (default), the progress bars show the remaining time (see [Progress and remaining time](#progress-and-remaining-time))
@@ -126,6 +129,8 @@ The FFMPEG command used for **tempo (without compression)** is the following:
 ffmpeg writes into a temporary `<name>.mp3.part` file in the destination folder, which is renamed to `<name>.mp3` only when ffmpeg succeeds (exit code 0). A failed or interrupted conversion leaves no partial `.mp3` behind, so "Skip existing files" never skips it on the next run.
 
 **Chapters** keep their source times in ffmpeg's output, so with a tempo other than 1 they would no longer match the audio. The application therefore writes the chapters with their times divided by the tempo into a temporary FFMETADATA file and passes it to ffmpeg as a second input (`-i chapters.txt -map_metadata 0 -map_chapters 1`); the other metadata (title, artist, cover...) comes from the source. The temporary file is always removed.
+
+With **Keep cover art**, a source with an embedded cover picture (an `attached_pic` stream, found by ffprobe during the scan) gets `-map 0:a:0 -map 0:<cover stream> -c:v copy` instead of `-vn`, so the picture is copied without re-encoding. Other pictures (e.g. WebP) and real video streams are dropped as before.
 
 FFmpeg's `atempo` filter only accepts factors between 0.5 and 2.0, so tempos below 0.5 are built as a chain of `atempo` filters whose product is the requested tempo (e.g. 0.3 -> `atempo=0.5,atempo=0.6`).
 

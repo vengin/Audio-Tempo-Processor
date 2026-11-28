@@ -37,6 +37,8 @@ DEFAULT_SPEC = {
     "no_output": False,     # ffmpeg does not create the output file
     "chapters": [],         # [[start, end, title or null], ...] reported by ffprobe -show_chapters
     "speed": "226x",        # value of "speed=" in the progress lines (e.g. "1.5x" or "N/A")
+    "cover": None,          # codec of an embedded cover picture (attached_pic stream), e.g. "mjpeg"
+    "video": False,         # the file has a real video stream (stream 0), e.g. a music video
 }
 
 # ffmpeg options that do NOT take a value. Every other "-xxx" option consumes the next argument.
@@ -112,6 +114,12 @@ def ffprobe(argv):
         return 1
     duration = spec["probe_duration"] if spec["probe_duration"] is not None else f"{float(spec['duration']):.6f}"
     result = {"format": {"duration": duration}}
+    if any("stream" in v for v in opts.get("-show_entries", [])):
+        streams = [{"codec_name": "h264", "codec_type": "video", "disposition": {"attached_pic": 0}}] if spec["video"] else []
+        streams.append({"codec_name": "mp3", "codec_type": "audio", "disposition": {"attached_pic": 0}})
+        if spec["cover"]:
+            streams.append({"codec_name": spec["cover"], "codec_type": "video", "disposition": {"attached_pic": 1}})
+        result["streams"] = [{"index": i, **st} for i, st in enumerate(streams)]
     if "-show_chapters" in opts:
         result["chapters"] = [
             {"id": i, "time_base": "1/1000", "start_time": fmt_chapter_time(c[0]), "end_time": fmt_chapter_time(c[1]),

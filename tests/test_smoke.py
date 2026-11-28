@@ -14,7 +14,7 @@ def test_app_loads_test_config(env):
 
 def test_fake_tools_probe_duration(env):
   f = env.audio("a.mp3", duration=7.5)
-  seconds, ok, chapters = env.app.get_metadata_info(env.fake_ffmpeg, str(f))
+  seconds, ok, chapters, cover = env.app.get_metadata_info(env.fake_ffmpeg, str(f))
   assert ok and seconds == 7
 
 
