@@ -133,3 +133,15 @@ def test_run_again_after_cancel(make_app):
   assert dst_files(env) == ["a.mp3", "b.mp3", "c.mp3"]
   assert (app.successfully_converted_files, app.skipped_files) == (2, 1)
   assert "Cancelled" not in env.status()
+
+
+def test_cancel_when_every_file_started_is_not_shown_complete(make_app):
+  """All files were started (none waiting): the overall bar still keeps the progress reached."""
+  env = make_app({"n_threads": 2})
+  env.audio("a.mp3", steps=2, step_delay=0.05, hang=60)
+  env.audio("b.mp3", steps=2, step_delay=0.05, hang=60)
+  app = env.app
+  cancel_when(env, lambda: running(app, "a.mp3", "b.mp3"))
+  env.run(timeout=30)
+  total = app.total_progress
+  assert total.progress_var.get() < 100 and not total.filename_var.get().startswith("100%"), total.filename_var.get()

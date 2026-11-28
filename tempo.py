@@ -921,7 +921,7 @@ class AudioProcessor:
         return
 
       # When all files processed, set progress to 100% (might be a bit smaller/larger otherwise)
-      if files_completed == self.total_files:
+      if files_completed == self.total_files and not self.cancel_requested:  # Cancelled: progress reached
         total_progress_message = f"100%  {files_completed}/{self.total_files}"
         self.total_progress.set_progress(100)
         self.total_progress.set_display_text(total_progress_message)
