@@ -31,6 +31,7 @@ DEFAULT_SPEC = {
     "exit_code": 0,         # ffmpeg exit code
     "steps": 4,             # number of progress ("time=") lines ffmpeg prints
     "step_delay": 0.01,     # delay (seconds) between progress lines
+    "start_delay": 0,       # seconds ffmpeg sleeps before its first progress line (start-up)
     "hang": 0,              # seconds to sleep after progress, before finishing (to test killing)
     "stderr_hex": None,     # raw bytes (hex) written to stderr before progress (e.g. invalid UTF-8)
     "no_output": False,     # ffmpeg does not create the output file
@@ -159,6 +160,8 @@ def ffmpeg(argv):
         out.write(json.dumps(doc)[:-1])  # partial document (no closing brace)
         out.flush()
 
+    if spec["start_delay"]:
+        time.sleep(float(spec["start_delay"]))
     steps = max(1, int(spec["steps"]))
     for i in range(1, steps + 1):
         t = out_duration * i / steps

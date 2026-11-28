@@ -18,6 +18,8 @@ def test_time_left_text():
   assert tempo.time_left_text(3725) == "1:02:05"
   assert tempo.time_left_text(None) == ""  # Unknown
   assert tempo.time_left_text(0) == ""     # Nothing left
+  assert tempo.time_left_text(0.4) == ""   # Not '0:00'
+  assert tempo.time_left_text(0.6) == "0:01"
   assert tempo.time_left_text(-1) == ""
 
 
@@ -92,6 +94,8 @@ def test_shown_time_counts_down_steadily(env):
   assert app.steady_time_left("a", 98.9, now=2.0) == 98.0   # Never ticks up by a little
   assert app.steady_time_left("a", 80.0, now=3.0) == 80.0   # Real change: follow at once
   assert app.steady_time_left("a", None, now=4.0) is None   # Unknown: nothing shown
+  assert app.steady_time_left("b", 3.0, now=0.0) == 3.0
+  assert app.steady_time_left("b", 0.0, now=1.0) == 0.0     # Converted (100%): no stale 0:02 countdown
 
 
 def record_info(monkeypatch):
@@ -182,3 +186,33 @@ def test_overall_time_equals_last_file_time(make_app, monkeypatch):
   assert checked
   for total, files in checked:
     assert total == max(files, key=lambda text: [int(x) for x in text.split(":")]), checked
+
+
+def test_next_file_starts_at_zero_percent(make_app, monkeypatch):
+  """A bar's next file starts at 0% with no remaining time from the previous file, even while
+  ffmpeg is still starting up (no progress line yet); a full bar never shows a remaining time."""
+  monkeypatch.setattr(tempo, "RATE_MIN_SPAN", 0.0)  # Short fake runs
+  monkeypatch.setattr(tempo, "SPEED_MIN_SPAN", 0.0)
+  seen = []  # (filename, progress, info) of bar 1 after each GUI update: what the user sees
+  original = tempo.AudioProcessor.process_gui_queue
+
+  def process_gui_queue(self):
+    original(self)
+    if self.progress_bars:
+      bar = self.progress_bars[0]
+      seen.append((bar.filename_var.get(), bar.progress_var.get(), bar.info_var.get()))
+  monkeypatch.setattr(tempo.AudioProcessor, "process_gui_queue", process_gui_queue)
+  env = make_app({"tempo": 2.0, "n_threads": 1})
+  env.audio("a.mp3", duration=80000, steps=4, step_delay=0.2)
+  env.audio("b.mp3", duration=80000, steps=4, step_delay=0.2, start_delay=1.0)  # Slow ffmpeg start-up
+  env.run()
+  b_seen = [(progress, info) for name, progress, info in seen if name == "b.mp3"]
+  assert b_seen and b_seen[0][0] == 0, b_seen[:3]
+  starting = b_seen[:next(i for i, (progress, _) in enumerate(b_seen) if progress > 0)]
+  assert len(starting) > 3 and all(progress == 0 for progress, _ in starting)  # 0% during the start-up
+  assert not [(p, i) for p, i in seen_full(seen) if i], seen
+
+
+def seen_full(seen):
+  """(progress, info) of the full bars in seen."""
+  return [(progress, info) for _, progress, info in seen if progress >= 100]

@@ -107,9 +107,8 @@ def format_eta(seconds):
 
 def time_left_text(seconds):
   """Remaining (wall-clock) time for a progress bar, e.g. '1:15'; '' if unknown (None) or none left."""
-  if seconds is None or seconds <= 0:
-    return ""
-  return format_eta(seconds)
+  text = format_eta(seconds) if seconds is not None else "0:00"
+  return "" if text == "0:00" else text  # Also under a second (e.g. at 100%, ffmpeg finishing)
 
 
 class RateMeter:
@@ -273,8 +272,10 @@ class CustomProgressBar(tk.Canvas):
 
   #############################################################################
   def set_progress(self, value):
-    """Sets the progress value and redraws the bar."""
+    """Sets the progress value and redraws the bar; a full bar has no remaining time."""
     self.progress_var.set(value)
+    if value >= 100:
+      self.info_var.set("")
     self.draw_progress_bar()
 
 
@@ -290,6 +291,15 @@ class CustomProgressBar(tk.Canvas):
   def set_info(self, info):
     """Sets the remaining time shown at the right edge of the bar and redraws the bar."""
     self.info_var.set(info)
+    self.draw_progress_bar()
+
+
+  #############################################################################
+  def prepare_new_file(self, display_text):
+    """Shows a new file at 0% with no remaining time (not the previous file's 100%)."""
+    self.filename_var.set(display_text)
+    self.info_var.set("")
+    self.progress_var.set(0)
     self.draw_progress_bar()
 
 
@@ -810,7 +820,7 @@ class AudioProcessor:
     if estimate is None:
       self.shown_time_left.pop(key, None)
       return None
-    if previous is not None:
+    if previous is not None and estimate >= 1:  # Under a second left (e.g. at 100%): no countdown
       counted_down = max(0.0, previous[0] - (now - previous[1]))
       if abs(estimate - counted_down) <= max(ETA_TOLERANCE, ETA_TOLERANCE_PCT * estimate):
         estimate = counted_down
@@ -959,8 +969,8 @@ class AudioProcessor:
       file_data = self.file_info[relative_path]
       dst_time = file_data["duration"]
 
-      # Display processed filename in progress bar
-      self.post_bar(progress_bar, os.path.basename(dst_file_path))
+      # Display processed filename in progress bar, at 0% until ffmpeg reports progress
+      self.gui_queue.put(("prepare", progress_bar, os.path.basename(dst_file_path)))
 
       # Chapters keep their source times in ffmpeg's output: give it times divided by the tempo
       if file_data.get("chapters") and self.settings.tempo != 1:
@@ -1581,6 +1591,8 @@ class AudioProcessor:
           event[1].set_display_text(event[2])
         elif kind == "info":
           event[1].set_info(event[2])
+        elif kind == "prepare":
+          event[1].prepare_new_file(event[2])
         elif kind == "file_done":
           file_done = True
         elif kind == "worker_done":
