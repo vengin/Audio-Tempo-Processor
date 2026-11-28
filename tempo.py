@@ -38,6 +38,8 @@ DFLT_PROCESS_CURRENT_FOLDER_ONLY = False # Process subfolders by default
 DFLT_PRESERVE_TIMESTAMPS = True
 DFLT_SHOW_REMAINING_TIME = True  # Remaining time (ETA) on the progress bars
 GUI_TIMEOUT = 0.3 # in seconds
+FILL_COLOR = "#A8D8A8"  # Progress bar fill (green)
+CANCELLED_FILL_COLOR = "#FF9999"  # Progress bar fill of a file stopped by Cancel (red)
 GUI_PUMP_INTERVAL = 50 # in ms; how often the main thread drains the GUI event queue
 UPDATE_STATUS_TIMEOUT = 1 # in seconds
 KILL_TIMEOUT = 1.0 # in seconds; total grace time for terminated ffmpeg processes before they are killed
@@ -223,6 +225,7 @@ class CustomProgressBar(tk.Canvas):
 
     # Bind configure event to handle resizing
     self.bind("<Configure>", self.draw_progress_bar)
+    self.fill_color = FILL_COLOR
 
     # Initial draw
     self.draw_progress_bar()
@@ -247,7 +250,7 @@ class CustomProgressBar(tk.Canvas):
 
     # Draw progress fill inside the border
     if fill_width > 0:
-      self.create_rectangle(2, 2, fill_width+2, height-2, fill="#A8D8A8")#, outline="")
+      self.create_rectangle(2, 2, fill_width+2, height-2, fill=self.fill_color)#, outline="")
 
     # Draw centered text (the remaining time is drawn separately, so the filename never moves)
     self.create_text(
@@ -300,6 +303,16 @@ class CustomProgressBar(tk.Canvas):
     self.filename_var.set(display_text)
     self.info_var.set("")
     self.progress_var.set(0)
+    self.fill_color = FILL_COLOR
+    self.draw_progress_bar()
+
+
+  #############################################################################
+  def set_cancelled(self, display_text):
+    """Shows a file stopped by Cancel: red, at the progress it reached, no remaining time."""
+    self.filename_var.set(display_text)
+    self.info_var.set("")
+    self.fill_color = CANCELLED_FILL_COLOR
     self.draw_progress_bar()
 
 
@@ -387,6 +400,7 @@ class AudioProcessor:
 
     # Using this flag for more gracefull shutdown, if closing application while files are still processed
     self.is_shutting_down = False
+    self.cancel_requested = False  # Cancel button: this run stops (the app stays open)
 
 
   def resolve_path(self, path_str):
@@ -543,8 +557,13 @@ class AudioProcessor:
     self.show_remaining_time_cb.pack(side=tk.LEFT, padx=(20, 0))
 
     # Run button
-    self.run_button = tk.Button(self.master, text="Run", command=self.start_processing, state=tk.NORMAL, height=2, width=20)
-    self.run_button.grid(row=6, column=1, pady=10)  # Added pady for vertical space
+    run_frame = ttk.Frame(self.master)
+    run_frame.grid(row=6, column=1, pady=10)  # Added pady for vertical space
+    self.run_button = tk.Button(run_frame, text="Run", command=self.start_processing, state=tk.NORMAL, height=2, width=20)
+    self.run_button.pack(side=tk.LEFT)
+    # Cancel button: enabled while processing (see start_processing/finish_processing)
+    self.cancel_button = tk.Button(run_frame, text="Cancel", command=self.cancel_processing, state=tk.DISABLED, height=2, width=10)
+    self.cancel_button.pack(side=tk.LEFT, padx=(10, 0))
 
     # Create a frame to hold the status_text and scrollbar
     status_frame = ttk.Frame(self.master)
@@ -785,7 +804,8 @@ class AudioProcessor:
     except Exception as e:
       logging.exception(f"Error monitoring progress for {relative_path}: {e}")
     finally:
-      self.gui_queue.put(("progress", progress_bar, 100))
+      if not self.cancel_requested:  # Cancelled: the bar keeps the progress it reached
+        self.gui_queue.put(("progress", progress_bar, 100))
       with self.processed_seconds_arr_lock:
         self.running_files.pop(relative_path, None)  # Before the event below: no later remaining time
       self.gui_queue.put(("info", progress_bar, ""))  # File finished: no remaining time
@@ -801,7 +821,7 @@ class AudioProcessor:
         except Exception as e:
           logging.error(f"Error waiting for ffmpeg ({relative_path}): {e}")
           break
-      failed = return_code != 0 and not self.is_shutting_down
+      failed = return_code != 0 and not self.stopping()
       if failed:
         msg = f"Error processing {relative_path}: ffmpeg exited with code {return_code}"
         if last_msg_line:
@@ -978,8 +998,8 @@ class AudioProcessor:
 
       # Generate ffmpeg command with tempo and optional compression
       ffmpeg_command = self.generate_ffmpeg_command(src_file_path, dst_file_path, chapters_file)
-      if self.is_shutting_down:
-        return  # Never start ffmpeg while closing
+      if self.stopping():
+        return  # Never start ffmpeg while closing or cancelled
       # Start FFMPEG process for each file (n_threads); only stderr (progress) is read
       process = subprocess.Popen(
         ffmpeg_command,
@@ -991,7 +1011,7 @@ class AudioProcessor:
       )
       # Add process to active processes list; on_closing() may already have killed the others
       with self.processes_lock:
-        if self.is_shutting_down:
+        if self.stopping():
           process.kill()  # kill_active_processes() already ran (or runs after this): end it now
         else:
           self.active_processes.append(process)
@@ -1002,6 +1022,9 @@ class AudioProcessor:
         os.replace(tmp_dst_path, final_dst_path)  # Only complete outputs get the final name
         converted_sz = (os.path.getsize(src_file_path), os.path.getsize(final_dst_path))
         outcome = "success"
+      elif self.cancel_requested:
+        outcome = "cancelled"
+        self.gui_queue.put(("cancelled", progress_bar, f"Cancelled: {relative_path}"))
       elif not self.is_shutting_down:
         outcome = "error"  # monitor_progress() already reported the failure
 
@@ -1090,8 +1113,8 @@ class AudioProcessor:
       dirs[:] = [d for d in dirs if self.real_path_key(os.path.join(root, d)) != dst_dir_key]
 
       for file in sorted(files):
-        if self.is_shutting_down:
-          return  # Closing: stop scanning (no worker is started)
+        if self.stopping():
+          return  # Closing or cancelled: stop scanning (no worker is started)
         if file.lower().endswith(AUD_EXT):
           full_path = os.path.join(root, file)
           relative_path = os.path.relpath(full_path, resolved_src_dir)
@@ -1174,8 +1197,8 @@ class AudioProcessor:
     """Main thread: creates the progress bars and starts the workers after the scan.
     Returns False if there is nothing to process (processing already finished)."""
     self.scanning = False
-    # Check, if there are no audio files to process (or the scan failed)
-    if not ok or self.total_files == 0:
+    # Check, if there are no audio files to process (or the scan failed or was cancelled)
+    if not ok or self.total_files == 0 or self.stopping():
       self.finish_processing(False)
       return False
 
@@ -1241,7 +1264,7 @@ class AudioProcessor:
   #############################################################################
   def worker(self, thread_index, first_item=None):
     """Worker function for each thread: processes first_item (if any), then files from the queue."""
-    while not self.is_shutting_down:  # Check shutdown flag
+    while not self.stopping():  # Check shutdown/cancel flag
       try:
         from_queue = first_item is None
         if from_queue:
@@ -1251,7 +1274,7 @@ class AudioProcessor:
           (file_path, relative_path), first_item = first_item, None
 
         # Check shutdown flag immediately after getting item
-        if file_path is None or self.is_shutting_down:
+        if file_path is None or self.stopping():
           if from_queue:
             self.queue.task_done()
           break
@@ -1285,6 +1308,42 @@ class AudioProcessor:
 
     # Last event of this worker; process_gui_queue() finishes processing after the last one
     self.gui_queue.put(("worker_done",))
+
+
+  #############################################################################
+  def stopping(self):
+    """True once the run must stop: the window is closing or Cancel was confirmed."""
+    return self.is_shutting_down or self.cancel_requested
+
+
+  #############################################################################
+  def cancel_processing(self):
+    """Cancel button (main thread): after confirmation stops the run. Finished outputs are kept;
+    running conversions are stopped and their unfinished outputs deleted; waiting files are not started."""
+    if self.processing_complete or self.cancel_requested:
+      return
+    if not messagebox.askyesno("Cancel Processing",
+        "Cancel processing?\n\nFinished files are kept; files being converted are stopped "
+        "and their unfinished outputs deleted."):
+      return
+    if self.processing_complete:  # The run ended while the question was shown
+      return
+    self.cancel_requested = True
+    self.cancel_button.config(state=tk.DISABLED)
+    msg = "Cancelling..."
+    self.update_status(msg)
+    logging.info(msg)
+    with self.processed_seconds_arr_lock:
+      self.pending_files.clear()  # Waiting files will not run (remaining times)
+    while True:  # Waiting files are never started
+      try:
+        self.queue.get_nowait()
+        self.queue.task_done()
+      except queue.Empty:
+        break
+    # Stop the running ffmpeg processes without freezing the window (kill_active_processes waits);
+    # a process started after this is killed when it registers (see process_file)
+    threading.Thread(target=self.kill_active_processes, name="Cancel", daemon=True).start()
 
 
   #############################################################################
@@ -1368,6 +1427,7 @@ class AudioProcessor:
       self.ffmpeg_path_note = f"FFMPEG not found at: {configured_ffmpeg_path}; using {self.ffmpeg_path.get()} (found on PATH)"
 
     self.processing_complete = False
+    self.cancel_requested = False
     self.active_threads = 0
     self.files_completed_attempt = 0
     self.successfully_converted_files = 0
@@ -1398,6 +1458,7 @@ class AudioProcessor:
     # Disabled at once: the scan below may take a while
     self.run_button.config(state=tk.DISABLED)
     self.show_remaining_time_cb.state(["disabled"])  # This run uses the snapshot value
+    self.cancel_button.config(state=tk.NORMAL)
     self.update_status("Scanning source files...")
 
     # Find, count and queue all audio files in a background thread (ffprobe per file), so the
@@ -1459,13 +1520,18 @@ class AudioProcessor:
 
     # Example msg: "3 Files Total: 1 processed, 1 Skipped, 1 Error. Compression ratio  3.95"
     # Add Total and Processed files
-    msg = f"{self.total_files} Files Total: {self.successfully_converted_files} Processed"
+    msg = "Cancelled. " if self.cancel_requested else ""
+    msg += f"{self.total_files} Files Total: {self.successfully_converted_files} Processed"
     # Add non-zero Skipped files
     if self.skipped_files:
       msg += f", {self.skipped_files} Skipped"
     # Add non-zero Error files
     if self.error_files:
       msg += f", {self.error_files} Errors"
+    # Cancelled: stopped while converting or never started
+    cancelled = self.total_files - self.successfully_converted_files - self.skipped_files - self.error_files
+    if self.cancel_requested and cancelled > 0:
+      msg += f", {cancelled} Cancelled"
     # Add Processing time
     if (processing_time != 0) and (self.skipped_files < self.total_files):
       msg += f" in {processing_time_str}."
@@ -1477,10 +1543,13 @@ class AudioProcessor:
     self.update_status("\n" + msg)
     logging.info(msg)
     self.run_button.config(state=tk.NORMAL)
+    self.cancel_button.config(state=tk.DISABLED)
     self.show_remaining_time_cb.state(["!disabled"])
 
-    # 100%
-    if hasattr(self, 'total_progress'):
+    # 100% (cancelled: the overall bar keeps the progress reached, without a remaining time)
+    if getattr(self, 'total_progress', None) is not None and self.cancel_requested:
+      self.total_progress.set_info("")
+    elif hasattr(self, 'total_progress'):
       total_progress_message = f"100%  {self.files_completed_attempt}/{self.total_files}"
       self.total_progress.set_progress(100)
       self.total_progress.set_display_text(total_progress_message)
@@ -1593,6 +1662,8 @@ class AudioProcessor:
           event[1].set_info(event[2])
         elif kind == "prepare":
           event[1].prepare_new_file(event[2])
+        elif kind == "cancelled":
+          event[1].set_cancelled(event[2])
         elif kind == "file_done":
           file_done = True
         elif kind == "worker_done":
