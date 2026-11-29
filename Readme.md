@@ -64,7 +64,7 @@ The configuration is saved when the application is closed. To edit `tempo_config
    - Relative paths are resolved starting from the directory where the script itself is located.
    - The source folder must exist and a destination folder is required; it must differ from the source folder (source files are never overwritten). A destination inside the source folder is excluded from scanning.
 3. Adjust tempo value (0-2, where 1 is normal speed)
-4. Choose number of processing threads (1-16)
+4. Choose number of processing threads (1-16); the number of logical processors of the PC is shown next to it
 5. Select file overwrite behavior:
    - Skip existing files
    - Overwrite existing files
@@ -114,7 +114,7 @@ The summary line counts the cancelled files. A later run with "Skip existing fil
   - < 1: Slower playback
   - 1: Normal speed
   - \> 1: Faster playback
-- **Threads**: 1-16 concurrent processing threads
+- **Threads**: 1-16 concurrent processing threads ("This PC: N logical processors" next to it shows how many the CPU can run at once)
 - **Encoding Preset**: output format and quality (see [Encoding Preset](#encoding-preset))
 - **Keep cover art**: If checked (default), an embedded cover picture (JPEG or PNG) is copied unchanged into the output. A real video stream is never kept
 - **Process Current Folder Only**: If checked, subdirectories in the source folder are ignored

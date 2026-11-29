@@ -619,9 +619,14 @@ class AudioProcessor:
 
     # Number of threads 1-DFLT_N_THREADS_MAX
     ttk.Label(self.master, text="Number of threads:").grid(row=3, column=0, sticky=tk.W, padx=5)
+    threads_frame = ttk.Frame(self.master)
+    threads_frame.grid(row=3, column=1, sticky=tk.W)
     n_thread_values = list(range(1, DFLT_N_THREADS_MAX+1))  # Creates a list from 1 to DFLT_N_THREADS_MAX
-    self.n_threads_combo = ttk.Combobox(self.master, textvariable=self.n_threads, values=n_thread_values, width=3, state="readonly")
-    self.n_threads_combo.grid(row=3, column=1, sticky=tk.W)
+    self.n_threads_combo = ttk.Combobox(threads_frame, textvariable=self.n_threads, values=n_thread_values, width=3, state="readonly")
+    self.n_threads_combo.pack(side=tk.LEFT)
+    # How many threads this PC can run at once (logical processors, as in Task Manager)
+    if os.cpu_count():
+      ttk.Label(threads_frame, text=f"This PC: {os.cpu_count()} logical processors").pack(side=tk.LEFT, padx=(20, 0))
 
     # File options in row 4
     ttk.Label(self.master, text="File Overwrite Options:").grid(row=4, column=0, sticky=tk.W, padx=5)
