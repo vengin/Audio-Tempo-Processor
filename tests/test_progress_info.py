@@ -1,5 +1,8 @@
-"""Progress bars show the remaining time, per file and overall, from a simulation of the rest of the run."""
+"""Progress bars show the remaining time, per file and overall, from the recently measured speeds:
+a file: its remaining audio / its own recent speed; overall: while files wait, all remaining audio /
+the recent speed of all files (at least the longest file time), else the longest file time."""
 import re
+import time
 
 import pytest
 
@@ -15,11 +18,11 @@ def test_format_eta(seconds, text):
 
 def test_time_left_text():
   assert tempo.time_left_text(75) == "1:15"
+  assert tempo.time_left_text(74.2) == "1:15"  # Rounded up
   assert tempo.time_left_text(3725) == "1:02:05"
   assert tempo.time_left_text(None) == ""  # Unknown
   assert tempo.time_left_text(0) == ""     # Nothing left
-  assert tempo.time_left_text(0.4) == ""   # Not '0:00'
-  assert tempo.time_left_text(0.6) == "0:01"
+  assert tempo.time_left_text(0.001) == "0:01"  # Not '0:00'
   assert tempo.time_left_text(-1) == ""
 
 
@@ -47,76 +50,103 @@ def test_rate_meter_needs_a_minimum_span():
   assert meter.rate() == 200 and meter.time_left(1000) == 5
 
 
-def learned(model, n, speed, t0=0.0):
-  """Lets model measure `speed` per file with n files running (from t0 for 10 s)."""
-  model.add(t0, n, 0)
-  model.add(t0 + 10, n, n * speed * 10)
-
-
-def test_speed_model_learns_per_number_of_files():
-  model = tempo.SpeedModel()
-  assert model.speed(4) is None  # Nothing measured yet
-  learned(model, 6, 70)
-  assert model.speed(6) == pytest.approx(70)
-  assert model.speed(12) == pytest.approx(35)  # More files: the total speed is shared
-  assert model.speed(5) == pytest.approx(84)  # Fewer files: same total speed (420) ...
-  assert model.speed(1) == pytest.approx(70 * 6 ** 0.5)  # ... but one file at most sqrt(6) times faster
-  learned(model, 2, 172, t0=100)  # Measured later in the run: used from now on
-  assert model.speed(2) == pytest.approx(172)
-  assert model.speed(1) == pytest.approx(172 * 2 ** 0.5)
-  assert model.speed(6) == pytest.approx(70)
-
-
-def test_speed_model_averages_until_a_speed_is_learned():
-  # Fast PC: the number of running files changes every 2 s, before SPEED_MIN_SPAN (5 s) at any n.
-  # Each file converts 100 audio s/s: the average speed is used (an ETA is shown).
-  model = tempo.SpeedModel()
-  model.add(0.0, 0, 0)
-  model.add(0.0, 4, 0)
-  assert model.speed(4) is None
-  total = 0
-  for t, n in ((2, 4), (4, 3), (6, 2)):  # n files ran for the 2 s before t; now one fewer runs
-    total += n * 100 * 2
-    model.add(t, n - 1, total)
-    if t < tempo.RATE_MIN_SPAN:
-      assert model.speed(n - 1) is None  # Measured for too short
-  assert not model.speed_by_n  # Nothing learned at any n ...
-  assert model.speed(3) == pytest.approx(100)  # ... the average over 4, 3 and 2 files (mean n 3)
-  assert model.speed(6) == pytest.approx(50)  # Other n: same rule as for a learned speed
-  assert model.speed(1) == pytest.approx(100 * 3 ** 0.5)
-  model.add(16, 1, total + 220 * 10)  # 1 file for 10 s: a speed is learned and replaces the average
-  assert model.speed(1) == pytest.approx(220)
-
-
-def test_simulation_speeds_up_files_when_others_finish():
-  speed = {2: 100, 1: 150}.get
-  finish, total = tempo.simulate_finish_times({"a": (1000, 1.0), "b": (500, 1.0)}, [], speed)
-  # Both at 100/s until b finishes (5 s); then a alone at 150/s: 500 left -> 3.33 s
-  assert finish["b"] == pytest.approx(5)
-  assert finish["a"] == pytest.approx(5 + 500 / 150)
-  assert total == pytest.approx(finish["a"])
-
-
-def test_simulation_starts_pending_files_and_uses_file_factors():
-  speed = lambda n: 100.0
-  finish, total = tempo.simulate_finish_times({"a": (1000, 2.0), "b": (100, 1.0)}, [300, 50], speed)
-  assert finish["a"] == pytest.approx(5)    # 200/s
-  assert finish["b"] == pytest.approx(1)
-  # Pending files take b's place: 300 (1..4 s), then 50 (4..4.5 s)
-  assert set(finish) == {"a", "b"} and total == pytest.approx(5)
-  finish, total = tempo.simulate_finish_times({"b": (100, 1.0)}, [300, 600], speed)
-  assert finish == {"b": pytest.approx(1)} and total == pytest.approx(10)
-
-
-def test_shown_time_counts_down_steadily(env):
+@pytest.fixture
+def timing(env, monkeypatch):
+  """The app with its settings taken (remaining time on), an overall bar and times shown at every call."""
   app = env.app
-  assert app.steady_time_left("a", 100.0, now=0.0) == 100.0
-  assert app.steady_time_left("a", 98.5, now=1.0) == 99.0   # Close to 100 - 1: keep counting down
-  assert app.steady_time_left("a", 98.9, now=2.0) == 98.0   # Never ticks up by a little
-  assert app.steady_time_left("a", 80.0, now=3.0) == 80.0   # Real change: follow at once
-  assert app.steady_time_left("a", None, now=4.0) is None   # Unknown: nothing shown
-  assert app.steady_time_left("b", 3.0, now=0.0) == 3.0
-  assert app.steady_time_left("b", 0.0, now=1.0) == 0.0     # Converted (100%): no stale 0:02 countdown
+  app.settings = app.snapshot_settings()
+  assert app.settings.show_remaining_time
+  app.total_progress = tempo.CustomProgressBar(env.root, width=600, height=20)
+  monkeypatch.setattr(tempo, "TIME_LEFT_INTERVAL", 0.0)
+  return app
+
+
+def running(app, *files, waiting=()):
+  """Sets the running files: (name, output duration, converted so far, recent speed, seconds since
+  ffmpeg reported it); returns their bars."""
+  bars = {}
+  now = time.monotonic()
+  for name, dst_time, processed, rate, age in files:
+    bars[name] = tempo.CustomProgressBar(app.master, width=600, height=20)
+    app.running_files[name] = {"bar": bars[name], "dst_time": dst_time, "processed": processed, "rate": rate,
+                               "reported": now - age}
+    app.processed_seconds_arr[name] = processed
+  app.pending_files.update({f"wait{i}": d for i, d in enumerate(waiting)})
+  return bars
+
+
+def test_file_time_is_its_remaining_audio_over_its_speed(timing):
+  bars = running(timing, ("a", 1000, 400, 100, 0.0), ("b", 1000, 900, 50, 0.0), ("c", 1000, 100, 0, 0.0))
+  timing.update_time_left(run_finished=False)
+  assert bars["a"].info_var.get() == "0:06"  # 600 s of audio at 100 s/s
+  assert bars["b"].info_var.get() == "0:02"
+  assert bars["c"].info_var.get() == ""  # Speed not measured yet
+
+
+def test_file_time_counts_down_between_ffmpeg_reports(timing):
+  # ffmpeg reports about every 0.5 s: the time since its last report is already gone
+  bars = running(timing, ("a", 1000, 400, 100, 2.5))
+  timing.update_time_left(run_finished=False)
+  assert bars["a"].info_var.get() == "0:04"  # 6 s - 2.5 s, rounded up
+
+
+def test_file_shows_at_least_one_second_until_it_is_finished(timing):
+  # At 100% (or past its estimate) a file still being finished by ffmpeg shows 0:01, not nothing
+  bars = running(timing, ("done", 1000, 1000, 100, 0.0), ("late", 1000, 900, 100, 5.0))
+  timing.update_time_left(run_finished=False)
+  assert bars["done"].info_var.get() == "0:01"
+  assert bars["late"].info_var.get() == "0:01"
+  bars["done"].set_progress(100)  # A full bar keeps it
+  assert bars["done"].info_var.get() == "0:01"
+
+
+def test_overall_time_without_waiting_files_is_the_longest_file_time(timing):
+  running(timing, ("a", 1000, 400, 100, 0.0), ("b", 1000, 100, 100, 0.0))
+  timing.total_meter = tempo.RateMeter(min_span=0)
+  timing.total_meter.add(time.monotonic() - 5, 0)  # All files together: 100 s/s (would give 0:15)
+  timing.update_time_left(run_finished=False)
+  assert timing.total_progress.info_var.get() == "0:09"  # b: 900 s at 100 s/s
+
+
+def test_overall_time_with_waiting_files_uses_the_speed_of_all_files(timing):
+  running(timing, ("a", 1000, 500, 100, 0.0), waiting=[1950])
+  timing.total_meter = tempo.RateMeter(min_span=0)
+  timing.total_meter.add(time.monotonic() - 5, 0)  # 500 s converted in 5 s: 100 s/s
+  timing.update_time_left(run_finished=False)
+  assert timing.total_progress.info_var.get() == "0:25"  # (500 + 1950) s at 100 s/s
+
+
+def test_overall_time_with_waiting_files_is_at_least_the_longest_file_time(timing):
+  running(timing, ("a", 10000, 500, 100, 0.0), waiting=[100])
+  timing.total_meter = tempo.RateMeter(min_span=0)
+  timing.total_meter.add(time.monotonic() - 1, 0)  # 500 s/s together: 21 s
+  timing.update_time_left(run_finished=False)
+  assert timing.total_progress.info_var.get() == "1:35"  # a alone needs 95 s
+
+
+def test_shown_times_change_once_per_interval(timing, monkeypatch):
+  monkeypatch.setattr(tempo, "TIME_LEFT_INTERVAL", 60.0)
+  bars = running(timing, ("a", 1000, 400, 100, 0.0))
+  timing.update_time_left(run_finished=False)
+  assert bars["a"].info_var.get() == "0:06"
+  timing.running_files["a"]["processed"] = 700
+  timing.update_time_left(run_finished=False)
+  assert bars["a"].info_var.get() == "0:06"  # Not yet
+  timing.update_time_left(run_finished=True)  # The end of the run is shown at once
+  assert bars["a"].info_var.get() == "" and timing.total_progress.info_var.get() == ""
+
+
+def test_overall_time_stays_between_its_updates(timing, monkeypatch):
+  # The overall bar's '40%  0/1' text changes more often than its remaining time: it must not clear it
+  monkeypatch.setattr(tempo, "TIME_LEFT_INTERVAL", 60.0)
+  running(timing, ("a", 1000, 400, 100, 0.0))
+  timing.total_dst_seconds, timing.total_files = 1000, 1
+  timing.update_total_progress(force=True)
+  assert timing.total_progress.info_var.get() == "0:06"
+  timing.running_files["a"]["processed"] = timing.processed_seconds_arr["a"] = 500
+  timing.update_total_progress(force=True)  # Within the interval: the text is updated, the time kept
+  assert timing.total_progress.filename_var.get() == "50%  0/1"
+  assert timing.total_progress.info_var.get() == "0:06"
 
 
 def record_info(monkeypatch):
@@ -138,7 +168,7 @@ def test_file_bar_shows_time_left_then_clears(make_app, monkeypatch):
   calls = record_info(monkeypatch)
   env = make_app({"tempo": 2.0, "n_threads": 1})
   monkeypatch.setattr(tempo, "RATE_MIN_SPAN", 0.0)  # Short fake runs
-  monkeypatch.setattr(tempo, "SPEED_MIN_SPAN", 0.0)
+  monkeypatch.setattr(tempo, "TIME_LEFT_INTERVAL", 0.0)
   env.audio("a.mp3", duration=80000, steps=4, step_delay=0.2, speed="N/A")  # Long audio: time left > 0
   env.run()
   bar = env.app.progress_bars[0]
@@ -152,7 +182,7 @@ def test_file_bar_shows_time_left_then_clears(make_app, monkeypatch):
 def test_overall_bar_shows_time_left_then_clears(make_app, monkeypatch):
   calls = record_info(monkeypatch)
   monkeypatch.setattr(tempo, "RATE_MIN_SPAN", 0.0)  # Short fake runs
-  monkeypatch.setattr(tempo, "SPEED_MIN_SPAN", 0.0)
+  monkeypatch.setattr(tempo, "TIME_LEFT_INTERVAL", 0.0)
   env = make_app({"n_threads": 2})
   for name in ("a.mp3", "b.mp3", "c.mp3"):
     env.audio(name, duration=80000, steps=4, step_delay=0.2)
@@ -189,7 +219,7 @@ def test_info_is_right_aligned_and_does_not_move_the_name(env):
 def test_overall_time_equals_last_file_time(make_app, monkeypatch):
   """With no file waiting, the overall time is exactly the largest time of the running files."""
   monkeypatch.setattr(tempo, "RATE_MIN_SPAN", 0.0)  # Short fake runs
-  monkeypatch.setattr(tempo, "SPEED_MIN_SPAN", 0.0)
+  monkeypatch.setattr(tempo, "TIME_LEFT_INTERVAL", 0.0)
   env = make_app({"n_threads": 2})
   env.audio("long.mp3", duration=400000, steps=12, step_delay=0.2)
   env.audio("short.mp3", duration=100000, steps=4, step_delay=0.2)
@@ -211,9 +241,9 @@ def test_overall_time_equals_last_file_time(make_app, monkeypatch):
 
 def test_next_file_starts_at_zero_percent(make_app, monkeypatch):
   """A bar's next file starts at 0% with no remaining time from the previous file, even while
-  ffmpeg is still starting up (no progress line yet); a full bar never shows a remaining time."""
+  ffmpeg is still starting up (no progress line yet); a full bar shows at most 0:01."""
   monkeypatch.setattr(tempo, "RATE_MIN_SPAN", 0.0)  # Short fake runs
-  monkeypatch.setattr(tempo, "SPEED_MIN_SPAN", 0.0)
+  monkeypatch.setattr(tempo, "TIME_LEFT_INTERVAL", 0.0)
   seen = []  # (filename, progress, info) of bar 1 after each GUI update: what the user sees
   original = tempo.AudioProcessor.process_gui_queue
 
@@ -231,9 +261,30 @@ def test_next_file_starts_at_zero_percent(make_app, monkeypatch):
   assert b_seen and b_seen[0][0] == 0, b_seen[:3]
   starting = b_seen[:next(i for i, (progress, _) in enumerate(b_seen) if progress > 0)]
   assert len(starting) > 3 and all(progress == 0 for progress, _ in starting)  # 0% during the start-up
-  assert not [(p, i) for p, i in seen_full(seen) if i], seen
+  assert not [(p, i) for p, i in seen_full(seen) if i not in ("", "0:01")], seen
 
 
 def seen_full(seen):
   """(progress, info) of the full bars in seen."""
   return [(progress, info) for _, progress, info in seen if progress >= 100]
+
+
+def test_remaining_time_stays_until_the_file_is_finished(make_app, monkeypatch):
+  """At 100% ffmpeg still finishes the file (here 1.5 s): the bar keeps 0:01 until it is done."""
+  monkeypatch.setattr(tempo, "RATE_MIN_SPAN", 0.0)  # Short fake runs
+  monkeypatch.setattr(tempo, "TIME_LEFT_INTERVAL", 0.0)
+  seen = []
+  original = tempo.AudioProcessor.process_gui_queue
+
+  def process_gui_queue(self):
+    original(self)
+    if self.progress_bars:
+      bar = self.progress_bars[0]
+      seen.append((bar.filename_var.get(), bar.progress_var.get(), bar.info_var.get()))
+  monkeypatch.setattr(tempo.AudioProcessor, "process_gui_queue", process_gui_queue)
+  env = make_app({"tempo": 2.0, "n_threads": 1})
+  env.audio("a.mp3", duration=80000, steps=4, step_delay=0.2, hang=1.5)
+  env.run()
+  full = seen_full(seen)
+  assert [i for p, i in full].count("0:01") > 5, full  # Shown during the 1.5 s at 100%
+  assert full[-1][1] == ""  # Finished: removed

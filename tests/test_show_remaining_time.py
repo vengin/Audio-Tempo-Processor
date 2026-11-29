@@ -9,7 +9,7 @@ import tempo
 @pytest.fixture(autouse=True)
 def short_spans(monkeypatch):
   monkeypatch.setattr(tempo, "RATE_MIN_SPAN", 0.0)  # Short fake runs
-  monkeypatch.setattr(tempo, "SPEED_MIN_SPAN", 0.0)
+  monkeypatch.setattr(tempo, "TIME_LEFT_INTERVAL", 0.0)
 
 
 def record_info(monkeypatch):
@@ -74,9 +74,8 @@ def test_switched_on_shows_remaining_time(make_app, monkeypatch):
 def test_switched_off_calculates_nothing(make_app, monkeypatch):
   def fail(*args, **kwargs):
     raise AssertionError("remaining time calculated although switched off")
-  for name in ("simulate_finish_times", "RateMeter"):
-    monkeypatch.setattr(tempo, name, fail)
-  monkeypatch.setattr(tempo.SpeedModel, "add", fail)
+  monkeypatch.setattr(tempo, "RateMeter", fail)
+  monkeypatch.setattr(tempo, "time_left_text", fail)
   env = make_app({"n_threads": 2, "show_remaining_time": "false"})
   run_long_files(env)
   assert "3 Files Total: 3 Processed" in env.status()
