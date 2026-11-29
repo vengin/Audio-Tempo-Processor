@@ -354,7 +354,7 @@ class AudioProcessor:
     self.n_threads = tk.IntVar(value=DFLT_N_THREADS)
 
     # Load application configuration
-    self.config = configparser.ConfigParser()
+    self.config = configparser.ConfigParser(strict=False)  # A key given twice: its last value (see load_config)
     self.normal_geometry = None  # "WxH+X+Y" of the normal (not maximized) window; saved as window_geometry
     self.window_zoomed = False  # Maximized; saved as window_state
     self.load_config()
@@ -467,9 +467,18 @@ class AudioProcessor:
 
   #############################################################################
   def load_config(self):
-    """Loads config from tempo_config.ini. Missing or invalid keys keep their defaults."""
-    if not self.config.read(DFLT_CONFIG_FILE):
-      logging.warning("Config file not found. Using defaults.")
+    """Loads config from tempo_config.ini. Missing or invalid keys keep their defaults. The app always
+    starts, also with a file that a git merge or a hand edit broke: a key given twice uses its last
+    value, unreadable lines (e.g. conflict markers) are ignored and reported. Closing the app saves
+    a clean file."""
+    unreadable = None  # configparser error listing the lines that could not be read
+    try:
+      if not self.config.read(DFLT_CONFIG_FILE):
+        logging.warning("Config file not found. Using defaults.")
+    except configparser.Error as err:  # The readable lines are loaded all the same
+      unreadable = err
+      # configparser keeps a line like '=======' as a key without a name: saved, it would spoil the key above it
+      self.config.remove_option(self.config.default_section, "")
     section = self.config['DEFAULT']
     invalid = []  # Invalid "key = value" entries, reported once below
 
@@ -517,8 +526,13 @@ class AudioProcessor:
       logging.warning(f"Ignoring invalid window_geometry in the config file: {geometry}")
     self.window_zoomed = section.get('window_state', 'normal').strip() == 'zoomed'
 
+    problems = []
+    if unreadable:
+      problems.append(f"Lines in the config file that could not be read (ignored):\n{unreadable}")
     if invalid:
-      msg = "Invalid values in the config file (defaults used instead):\n" + "\n".join(invalid)
+      problems.append("Invalid values in the config file (defaults used instead):\n" + "\n".join(invalid))
+    if problems:
+      msg = "\n\n".join(problems)
       logging.warning(msg)
       messagebox.showerror("Config Error", msg)
 
