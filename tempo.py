@@ -215,14 +215,23 @@ class SpeedModel:
   parallel. Files share the CPU: when files finish, the remaining ones get faster (e.g. measured:
   6 files ~70 each, 2 files ~170 each, 1 file ~220). The speed is learned for every n seen in this
   run (recent rate, see RateMeter); for other n the total speed of all files is assumed to stay the
-  same, but one file gets at most sqrt(n) times faster than measured with n files."""
+  same, but one file gets at most sqrt(n) times faster than measured with n files.
+  Until a speed is learned (e.g. on a fast PC every n lasts less than SPEED_MIN_SPAN), the average
+  speed of one file over the recent window is used, whatever the number of files was meanwhile."""
   def __init__(self):
     self.speed_by_n = {}  # n -> learned speed of one file while n files run
     self.n = None  # Number of files running while self.meter measures
     self.meter = None  # Combined rate of all files, while n stays the same
+    self.file_time = 0.0  # Conversion time summed over the running files (n files for 1 s: n s)
+    self.history = collections.deque()  # (time, total_processed, file_time), oldest first
 
   def add(self, t, n, total_processed):
     """Adds a sample: n files running, total_processed audio seconds converted so far (all files)."""
+    if self.history and self.n:
+      self.file_time += self.n * (t - self.history[-1][0])  # self.n files ran since the last sample
+    self.history.append((t, total_processed, self.file_time))
+    while len(self.history) > 2 and t - self.history[1][0] >= RATE_WINDOW:
+      self.history.popleft()
     if n != self.n:
       # ffmpeg reports progress in steps (about every 0.5 s): a short measurement would be too noisy
       self.n, self.meter = n, RateMeter(min_span=SPEED_MIN_SPAN)
@@ -232,15 +241,23 @@ class SpeedModel:
       if rate > 0:
         self.speed_by_n[n] = rate / n
 
+  def average_speed(self):
+    """{mean n: average speed of one file} over the recent window; {} if measured for too short."""
+    (t0, a0, f0), (t1, a1, f1) = self.history[0], self.history[-1]
+    if t1 - t0 < RATE_MIN_SPAN or a1 <= a0 or f1 <= f0:
+      return {}
+    return {max(1, round((f1 - f0) / (t1 - t0))): (a1 - a0) / (f1 - f0)}
+
   def speed(self, n):
     """Predicted speed of one file while n files run; None before anything was measured."""
-    if not self.speed_by_n:
+    known = self.speed_by_n or (self.average_speed() if self.history else {})
+    if not known:
       return None
-    if n in self.speed_by_n:
-      return self.speed_by_n[n]
-    total = max(k * v for k, v in self.speed_by_n.items())
-    n_min = min(self.speed_by_n)
-    cap = max(self.speed_by_n[n_min] * math.sqrt(n_min), max(self.speed_by_n.values()))
+    if n in known:
+      return known[n]
+    total = max(k * v for k, v in known.items())
+    n_min = min(known)
+    cap = max(known[n_min] * math.sqrt(n_min), max(known.values()))
     return min(total / n, cap)
 
 

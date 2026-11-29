@@ -67,6 +67,27 @@ def test_speed_model_learns_per_number_of_files():
   assert model.speed(6) == pytest.approx(70)
 
 
+def test_speed_model_averages_until_a_speed_is_learned():
+  # Fast PC: the number of running files changes every 2 s, before SPEED_MIN_SPAN (5 s) at any n.
+  # Each file converts 100 audio s/s: the average speed is used (an ETA is shown).
+  model = tempo.SpeedModel()
+  model.add(0.0, 0, 0)
+  model.add(0.0, 4, 0)
+  assert model.speed(4) is None
+  total = 0
+  for t, n in ((2, 4), (4, 3), (6, 2)):  # n files ran for the 2 s before t; now one fewer runs
+    total += n * 100 * 2
+    model.add(t, n - 1, total)
+    if t < tempo.RATE_MIN_SPAN:
+      assert model.speed(n - 1) is None  # Measured for too short
+  assert not model.speed_by_n  # Nothing learned at any n ...
+  assert model.speed(3) == pytest.approx(100)  # ... the average over 4, 3 and 2 files (mean n 3)
+  assert model.speed(6) == pytest.approx(50)  # Other n: same rule as for a learned speed
+  assert model.speed(1) == pytest.approx(100 * 3 ** 0.5)
+  model.add(16, 1, total + 220 * 10)  # 1 file for 10 s: a speed is learned and replaces the average
+  assert model.speed(1) == pytest.approx(220)
+
+
 def test_simulation_speeds_up_files_when_others_finish():
   speed = {2: 100, 1: 150}.get
   finish, total = tempo.simulate_finish_times({"a": (1000, 1.0), "b": (500, 1.0)}, [], speed)
