@@ -889,6 +889,7 @@ class AudioProcessor:
       meter = RateMeter()
       meter.add(time.monotonic(), 0)  # Rate from the start until the window fills
     with self.processed_seconds_arr_lock:
+      self.pending_files.pop(relative_path, None)  # Waiting -> running at once: its audio always counts
       self.running_files[relative_path] = {"bar": progress_bar, "dst_time": dst_time, "processed": 0.0, "rate": 0.0,
                                            "reported": time.monotonic()}
     try:
@@ -965,9 +966,11 @@ class AudioProcessor:
     speeds measured over the last RATE_WINDOW seconds (no prediction of later speed changes):
     a file: its remaining audio / its own recent speed, minus the time since ffmpeg reported it;
             at least 0:01 until the file is finished (also at 100%, while ffmpeg finishes the file);
-    the run: while files wait, all remaining audio (running and waiting files) / the recent speed
-             of all files together, but at least the longest file time (the run cannot end before
-             that file); once no file waits, the longest file time (one file left: its time).
+            none during its first RATE_MIN_SPAN seconds (speed not measured yet);
+    the run: once every file left is running and has its own time, the longest file time (one file
+             left: its time); before that (files waiting, or just started), all remaining audio
+             (running and waiting files) / the recent speed of all files together, but at least the
+             longest file time (the run cannot end before that file).
     The shown times change once every TIME_LEFT_INTERVAL, like a clock."""
     if not self.settings.show_remaining_time:
       return  # Switched off for this run: nothing calculated or shown
@@ -994,13 +997,15 @@ class AudioProcessor:
       if file_time is not None:
         file_times.append(file_time)
     total = None
-    if running and not run_finished and not has_waiting:
-      # No file waits: the run ends with the slowest running file (one file left: exactly its time)
-      total = max(file_times, default=None)
-    elif running and not run_finished:
-      left = waiting + sum(max(0.0, entry["dst_time"] - entry["processed"]) for entry in running)
-      estimates = file_times + [t for t in [self.total_meter.time_left(left)] if t is not None]
-      total = max(estimates, default=None)
+    if (running or has_waiting) and not run_finished:
+      if not has_waiting and len(file_times) == len(running):
+        # Every file left runs and has its own time: the run ends with the slowest (one file left: its time)
+        total = max(file_times)
+      else:
+        # Some audio has no time of its own (files waiting, or just started): all files' recent speed
+        left = waiting + sum(max(0.0, entry["dst_time"] - entry["processed"]) for entry in running)
+        estimates = file_times + [t for t in [self.total_meter.time_left(left)] if t is not None]
+        total = max(estimates, default=None)
     self.total_progress.set_info(time_left_text(total))
 
 
@@ -1053,8 +1058,6 @@ class AudioProcessor:
       if relative_path in self.processed_files_set:
         return  # Skip if already processed
       self.processed_files_set.add(relative_path)
-    with self.processed_seconds_arr_lock:
-      self.pending_files.pop(relative_path, None)  # No longer waiting (remaining times)
     process = None  # Define process outside try block
     tmp_dst_path = None  # Temporary ffmpeg output, removed unless the conversion succeeded
     chapters_file = None  # Temporary FFMETADATA file with the rescaled chapters, always removed
@@ -1194,6 +1197,8 @@ class AudioProcessor:
           os.remove(chapters_file)
         except Exception as e:
           logging.warning(f"Failed to remove temporary chapters file {chapters_file}: {e}")
+      with self.processed_seconds_arr_lock:
+        self.pending_files.pop(relative_path, None)  # Not run (e.g. skipped): no longer waiting (remaining times)
       # Count each file exactly once (interrupted by shutdown: completed, but no outcome)
       with self.processed_files_lock:
         self.files_completed_attempt += 1

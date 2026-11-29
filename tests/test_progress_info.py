@@ -1,6 +1,7 @@
 """Progress bars show the remaining time, per file and overall, from the recently measured speeds:
-a file: its remaining audio / its own recent speed; overall: while files wait, all remaining audio /
-the recent speed of all files (at least the longest file time), else the longest file time."""
+a file: its remaining audio / its own recent speed; overall: once every file left runs and has its own
+time, the longest file time, else all remaining audio / the recent speed of all files (at least the
+longest file time)."""
 import re
 import time
 
@@ -124,6 +125,37 @@ def test_overall_time_with_waiting_files_is_at_least_the_longest_file_time(timin
   assert timing.total_progress.info_var.get() == "1:35"  # a alone needs 95 s
 
 
+def all_files_speed(app, rate):
+  """The speed of all files together, measured over the last 5 s (the app adds the latest sample)."""
+  app.total_meter = tempo.RateMeter(min_span=0)
+  app.total_meter.add(time.monotonic() - 5, sum(app.processed_seconds_arr.values()) - 5 * rate)
+
+
+def test_overall_time_counts_a_file_that_has_no_time_yet(timing):
+  # b just started (no speed of its own yet): the overall is not just a's time
+  running(timing, ("a", 1000, 900, 100, 0.0), ("b", 1000, 0, 0, 0.0))
+  all_files_speed(timing, 120)
+  timing.update_time_left(run_finished=False)
+  assert timing.total_progress.info_var.get() == "0:10"  # (100 + 1000) s at 120 s/s, not a's 0:01
+
+
+def test_overall_time_is_shown_while_the_last_file_has_no_time_yet(timing):
+  # The last file started less than 3 s ago, the other files are finished
+  bars = running(timing, ("last", 1000, 300, 0, 0.0))
+  all_files_speed(timing, 150)
+  timing.update_time_left(run_finished=False)
+  assert bars["last"].info_var.get() == ""
+  assert timing.total_progress.info_var.get() == "0:05"  # 700 s at 150 s/s
+
+
+def test_overall_time_is_shown_between_two_files(timing):
+  # 1 thread: the previous file finished, the next one is not running yet
+  running(timing, waiting=[1000])
+  all_files_speed(timing, 120)
+  timing.update_time_left(run_finished=False)
+  assert timing.total_progress.info_var.get() == "0:09"  # 1000 s at 120 s/s
+
+
 def test_shown_times_change_once_per_interval(timing, monkeypatch):
   monkeypatch.setattr(tempo, "TIME_LEFT_INTERVAL", 60.0)
   bars = running(timing, ("a", 1000, 400, 100, 0.0))
@@ -216,8 +248,43 @@ def test_info_is_right_aligned_and_does_not_move_the_name(env):
   assert bar.info_var.get() == "" and set(text_items(bar)) == {"b.mp3"}
 
 
+def test_a_file_counts_as_waiting_until_it_is_running(make_app, monkeypatch):
+  """A starting file stays waiting until it runs (its audio always counts in the overall time);
+  a file that does not run (skipped when processed) is no longer waiting."""
+  monkeypatch.setattr(tempo, "RATE_MIN_SPAN", 0.0)  # Short fake runs
+  monkeypatch.setattr(tempo, "TIME_LEFT_INTERVAL", 0.0)
+  env = make_app({"n_threads": 1})
+  for name in ("a_late.m4a", "b.mp3", "c.mp3"):
+    env.audio(name, duration=80000, steps=4, step_delay=0.1)
+  app = env.app
+  original_scan = app.queue_audio_files
+
+  def queue_audio_files():
+    original_scan()
+    (env.dst / "a_late.mp3").write_text("late", encoding="utf-8")  # Appears after the scan: skipped
+  monkeypatch.setattr(app, "queue_audio_files", queue_audio_files)
+  starting = {}
+  original_monitor = tempo.AudioProcessor.monitor_progress
+
+  def monitor_progress(self, process, progress_bar, dst_time, relative_path):
+    starting[relative_path] = sorted(self.pending_files)  # ffmpeg started, progress not yet monitored
+    return original_monitor(self, process, progress_bar, dst_time, relative_path)
+  monkeypatch.setattr(tempo.AudioProcessor, "monitor_progress", monitor_progress)
+  both = []
+  original_update = app.update_time_left
+
+  def update_time_left(run_finished):
+    both.extend(set(app.running_files) & set(app.pending_files))
+    original_update(run_finished)
+  monkeypatch.setattr(app, "update_time_left", update_time_left)
+  env.run()
+  assert starting == {"b.mp3": ["b.mp3", "c.mp3"], "c.mp3": ["c.mp3"]}
+  assert both == []  # Never waiting and running at once
+  assert app.pending_files == {} and app.running_files == {}
+
+
 def test_overall_time_equals_last_file_time(make_app, monkeypatch):
-  """With no file waiting, the overall time is exactly the largest time of the running files."""
+  """Once every file left runs and has its own time, the overall time is exactly the largest of them."""
   monkeypatch.setattr(tempo, "RATE_MIN_SPAN", 0.0)  # Short fake runs
   monkeypatch.setattr(tempo, "TIME_LEFT_INTERVAL", 0.0)
   env = make_app({"n_threads": 2})
@@ -230,7 +297,7 @@ def test_overall_time_equals_last_file_time(make_app, monkeypatch):
   def update_time_left(run_finished):
     original(run_finished)
     files = [bar.info_var.get() for bar in app.progress_bars if bar.info_var.get()]
-    if not app.pending_files and files:
+    if not app.pending_files and files and len(files) == len(app.running_files):
       checked.append((app.total_progress.info_var.get(), files))
   monkeypatch.setattr(app, "update_time_left", update_time_left)
   env.run()
