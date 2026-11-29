@@ -114,7 +114,7 @@ The summary line counts the cancelled files. A later run with "Skip existing fil
   - < 1: Slower playback
   - 1: Normal speed
   - \> 1: Faster playback
-- **Threads**: 1-16 concurrent processing threads ("This PC: N logical processors" next to it shows how many the CPU can run at once)
+- **Threads**: 1-16 concurrent processing threads ("N Logical Processors" next to it shows how many the CPU can run at once)
 - **Encoding Preset**: output format and quality (see [Encoding Preset](#encoding-preset))
 - **Keep cover art**: If checked (default), an embedded cover picture (JPEG or PNG) is copied unchanged into the output. A real video stream is never kept
 - **Process Current Folder Only**: If checked, subdirectories in the source folder are ignored

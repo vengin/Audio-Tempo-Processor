@@ -626,7 +626,7 @@ class AudioProcessor:
     self.n_threads_combo.pack(side=tk.LEFT)
     # How many threads this PC can run at once (logical processors, as in Task Manager)
     if os.cpu_count():
-      ttk.Label(threads_frame, text=f"This PC: {os.cpu_count()} logical processors").pack(side=tk.LEFT, padx=(20, 0))
+      ttk.Label(threads_frame, text=f"{os.cpu_count()} Logical Processors").pack(side=tk.LEFT, padx=(20, 0))
 
     # File options in row 4
     ttk.Label(self.master, text="File Overwrite Options:").grid(row=4, column=0, sticky=tk.W, padx=5)
