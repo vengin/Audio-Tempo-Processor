@@ -270,7 +270,10 @@ def seen_full(seen):
 
 
 def test_remaining_time_stays_until_the_file_is_finished(make_app, monkeypatch):
-  """At 100% ffmpeg still finishes the file (here 1.5 s): the bar keeps 0:01 until it is done."""
+  """After its last progress report ffmpeg still needs 1.5 s (the fake's hang), longer than estimated:
+  the bar keeps 0:01 until the file is finished, then the time is removed. (The fake's last report
+  only arrives when it exits, so the bar is not yet full meanwhile; for a full bar see
+  test_file_shows_at_least_one_second_until_it_is_finished.)"""
   monkeypatch.setattr(tempo, "RATE_MIN_SPAN", 0.0)  # Short fake runs
   monkeypatch.setattr(tempo, "TIME_LEFT_INTERVAL", 0.0)
   seen = []
@@ -280,11 +283,16 @@ def test_remaining_time_stays_until_the_file_is_finished(make_app, monkeypatch):
     original(self)
     if self.progress_bars:
       bar = self.progress_bars[0]
-      seen.append((bar.filename_var.get(), bar.progress_var.get(), bar.info_var.get()))
+      seen.append((time.monotonic(), bar.progress_var.get(), bar.info_var.get()))
   monkeypatch.setattr(tempo.AudioProcessor, "process_gui_queue", process_gui_queue)
   env = make_app({"tempo": 2.0, "n_threads": 1})
   env.audio("a.mp3", duration=80000, steps=4, step_delay=0.2, hang=1.5)
   env.run()
-  full = seen_full(seen)
-  assert [i for p, i in full].count("0:01") > 5, full  # Shown during the 1.5 s at 100%
-  assert full[-1][1] == ""  # Finished: removed
+  infos = [info for _, _, info in seen]
+  assert "0:01" in infos and infos[-1] == "", infos  # Finished: removed
+  last = len(infos) - 1 - infos[::-1].index("0:01")  # The final 0:01 run, up to the end of the file
+  first = last
+  while first > 0 and infos[first - 1] == "0:01":
+    first -= 1
+  assert seen[last][0] - seen[first][0] >= 1.0, seen  # Kept during (most of) the 1.5 s
+  assert set(infos[last + 1:]) == {""}  # Not shown again
