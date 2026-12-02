@@ -20,7 +20,7 @@ A Python GUI application for audio files batch processssing, changing their temp
 - Configurable file overwrite behavior (Skip/Overwrite/Rename)
 - Optional processing of the current folder only (skipping subfolders)
 - Unicode (e.g. Cyrillic) file names, also in the log file (UTF-8)
-- Resizable window; its size and position (also maximized) are remembered between sessions
+- Resizable window
 - Settings persistence between sessions (saves its configuration in config file)
 
 ## Requirements
@@ -52,7 +52,6 @@ The configuration includes:
 - Preserve original modification time preference
 - Show remaining time preference
 - Keep cover art preference (`keep_cover_art`)
-- Window size and position (`window_geometry`) and whether it is maximized (`window_state`). If the saved position is on no monitor any more (e.g. a monitor was disconnected), the window opens at the default position with the saved size
 
 The configuration is saved when the application is closed. To edit `tempo_config.ini` by hand (e.g. the FFmpeg path, which has no field in the window), close the application first; otherwise it writes its own values back when it closes.
 

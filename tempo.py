@@ -7,7 +7,6 @@ from datetime import datetime
 import json
 import configparser
 import os
-import sys
 import subprocess
 import threading
 import queue
@@ -91,23 +90,6 @@ def encoding_params(settings):
   if settings.custom_channels == "Mono":
     params += ["-ac", "1"]
   return params
-
-
-# Saved window geometry: "WxH+X+Y" (Tk writes a negative position as "+-1500")
-GEOMETRY_RE = re.compile(r"^([1-9]\d*)x([1-9]\d*)\+(-?\d+)\+(-?\d+)$")
-WINDOW_STATES = ("normal", "zoomed")  # window_state in the config: normal or maximized
-
-
-def point_on_screen(root, x, y):
-  """True if the screen point (x, y) is on a monitor (Windows: any monitor; else the main screen)."""
-  if sys.platform == "win32":
-    try:
-      import ctypes
-      import ctypes.wintypes
-      return bool(ctypes.windll.user32.MonitorFromPoint(ctypes.wintypes.POINT(x, y), 0))  # 0: MONITOR_DEFAULTTONULL
-    except Exception:
-      pass
-  return 0 <= x < root.winfo_screenwidth() and 0 <= y < root.winfo_screenheight()
 
 
 def ffprobe_path_for(ffmpeg_path):
@@ -355,8 +337,6 @@ class AudioProcessor:
 
     # Load application configuration
     self.config = configparser.ConfigParser(strict=False)  # A key given twice: its last value (see load_config)
-    self.normal_geometry = None  # "WxH+X+Y" of the normal (not maximized) window; saved as window_geometry
-    self.window_zoomed = False  # Maximized; saved as window_state
     self.load_config()
 
     # Init variables
@@ -395,7 +375,6 @@ class AudioProcessor:
 
     # Create GUI elements
     self.create_widgets()
-    self.restore_window()
     # Initialize threading components
     self.queue = queue.Queue()
     # Worker threads never touch Tk: they post plain-data events here, drained by process_gui_queue()
@@ -518,14 +497,6 @@ class AudioProcessor:
     load('show_remaining_time', self.show_remaining_time_var, section.getboolean)
     load('keep_cover_art', self.keep_cover_art, section.getboolean)
 
-    # Window size/position (written by the app itself: an invalid value is only logged)
-    geometry = section.get('window_geometry', '').strip()
-    if GEOMETRY_RE.match(geometry):
-      self.normal_geometry = geometry
-    elif geometry:
-      logging.warning(f"Ignoring invalid window_geometry in the config file: {geometry}")
-    self.window_zoomed = section.get('window_state', 'normal').strip() == 'zoomed'
-
     problems = []
     if unreadable:
       problems.append(f"Lines in the config file that could not be read (ignored):\n{unreadable}")
@@ -535,42 +506,6 @@ class AudioProcessor:
       msg = "\n\n".join(problems)
       logging.warning(msg)
       messagebox.showerror("Config Error", msg)
-
-
-  #############################################################################
-  def restore_window(self):
-    """Restores the saved window size/position (a position on no monitor is not used) and maximized
-    state, then tracks the window (see track_window) so save_config() saves it."""
-    match = GEOMETRY_RE.match(self.normal_geometry or "")
-    if match:
-      width, height, x, y = map(int, match.groups())
-      # A point on the title bar must be on a monitor, so the window can be seen and moved
-      if point_on_screen(self.master, x + min(width // 2, 200), y + 10):
-        self.master.geometry(self.normal_geometry)
-      else:
-        logging.info(f"Saved window position is off-screen ({self.normal_geometry}): using the default position")
-        self.master.geometry(f"{width}x{height}")
-    if self.window_zoomed:
-      try:
-        self.master.state("zoomed")  # Windows, macOS
-      except tk.TclError:
-        try:
-          self.master.attributes("-zoomed", True)  # X11
-        except tk.TclError:
-          pass
-    self.master.bind("<Configure>", lambda event: self.track_window() if event.widget is self.master else None, add="+")
-
-
-  #############################################################################
-  def track_window(self):
-    """Remembers the normal (not maximized) geometry and whether the window is maximized.
-    A minimized or never shown window changes nothing."""
-    state = self.master.state()
-    if state == "normal":
-      self.normal_geometry = self.master.geometry()
-      self.window_zoomed = False
-    elif state == "zoomed":
-      self.window_zoomed = True
 
 
   #############################################################################
@@ -597,10 +532,8 @@ class AudioProcessor:
     self.config['DEFAULT']['process_current_folder_only'] = str(self.process_current_folder_var.get()).lower()
     self.config['DEFAULT']['preserve_timestamps'] = str(self.preserve_timestamps.get())
     self.config['DEFAULT']['show_remaining_time'] = str(self.show_remaining_time_var.get()).lower()
-    self.track_window()  # The window as it is now (no <Configure> event since the last change)
-    if self.normal_geometry:
-      self.config['DEFAULT']['window_geometry'] = self.normal_geometry
-      self.config['DEFAULT']['window_state'] = "zoomed" if self.window_zoomed else "normal"
+    self.config['DEFAULT'].pop('window_geometry', None)  # Saved by earlier versions: the window now fits its contents
+    self.config['DEFAULT'].pop('window_state', None)
     self.config['DEFAULT']['keep_cover_art'] = str(self.keep_cover_art.get()).lower()
     try:
       with open(DFLT_CONFIG_FILE, 'w') as configfile:
