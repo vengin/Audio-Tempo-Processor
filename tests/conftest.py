@@ -68,6 +68,31 @@ def _file_digest(path):
   return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
 
 
+class FakeTaskbar(tempo.TaskbarProgress):
+  """TaskbarProgress with its state logic, but recording instead of calling Windows:
+  ``shown`` lists ("state", TBPF value) / ("value", percent) in call order, ``flashes`` counts flash()."""
+
+  def __init__(self, window):
+    super().__init__(window)
+    self.shown = []
+    self.flashes = 0
+
+  def _show_state(self, state):
+    self.shown.append(("state", state))
+
+  def _show_value(self, percent):
+    self.shown.append(("value", percent))
+
+  def _flash(self):
+    self.flashes += 1
+
+
+@pytest.fixture(autouse=True)
+def _fake_taskbar(monkeypatch):
+  """Apps built by the tests never touch the real taskbar (see test_taskbar_progress.py)."""
+  monkeypatch.setattr(tempo, "TaskbarProgress", FakeTaskbar)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _protect_real_files():
   """Fails the session if tests modified the real config file next to tempo.py."""

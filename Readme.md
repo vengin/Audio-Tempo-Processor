@@ -12,6 +12,7 @@ A Python GUI application for audio files batch processssing, changing their temp
 - Supports multiple audio formats (MP3, M4A, M4B, WAV, OGG, FLAC, AC3)
 - Dynamic progress tracking for individual files and overall progress, based on processed time feedback from FFMPEG
 - Remaining time for every file being converted and for the whole run (optional, see [Progress and remaining time](#progress-and-remaining-time))
+- Overall progress also on the Windows taskbar button: green while processing, red after failed files or Cancel; after a successful run it is cleared and the button flashes (if the window is not in front)
 - **Cancel** button: stops the run, keeps the finished files (see [Cancel](#cancel))
 - List of the failed files with the reasons at the end of a run (see [Summary](#summary))
 - Chapters (e.g. in M4B audiobooks) are kept and their times rescaled to the new tempo
