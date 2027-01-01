@@ -489,7 +489,8 @@ class AudioProcessor:
     self.pending_files = {}  # relative path -> output duration (seconds), in processing order
     self.total_meter = None  # Recent speed of all files together (see update_time_left)
     self.next_time_left_update = 0.0  # Monotonic time the shown remaining times change next
-    self.total_dst_seconds = 0  # Total size of all files
+    self.total_dst_seconds = 0  # Total output duration of all files (after tempo), for the total progress
+    self.total_src_seconds = 0  # Total original duration of all files, for the scan summary
     self.total_dst_sz = 0  # Output size of successfully converted files (compression ratio)
     self.total_src_sz = 0  # Source size of successfully converted files (compression ratio)
     self.error_files = 0
@@ -1320,6 +1321,7 @@ class AudioProcessor:
     self.file_info = {}  # Dictionary to store file info
     self.processed_files_set.clear()
     self.total_dst_seconds = 0
+    self.total_src_seconds = 0
 
     last_update_time = time.time()
 
@@ -1369,6 +1371,7 @@ class AudioProcessor:
               # logging.debug(f"{relative_path}: dst_est_sz_kbt={dst_est_sz_kbt}")
               dst_seconds = int(duration_tempo)
               self.total_dst_seconds += dst_seconds
+              self.total_src_seconds += duration
               with self.processed_seconds_arr_lock:
                 if settings.show_remaining_time:
                   self.pending_files[relative_path] = duration_tempo
@@ -1384,20 +1387,20 @@ class AudioProcessor:
           current_time = time.time()
           if current_time - last_update_time >= UPDATE_STATUS_TIMEOUT:
             msg = f"{self.total_files} files analyzed, total duration: "
-            if (self.total_dst_seconds > 3600):  # > 1 Hour?
-              msg += f"{self.total_dst_seconds / (3600):.2f} Hours"
+            if (self.total_src_seconds > 3600):  # > 1 Hour?
+              msg += f"{self.total_src_seconds / (3600):.2f} Hours"
             else:
-              msg += f"{self.total_dst_seconds / (60):.2f} Minutes"
+              msg += f"{self.total_src_seconds / (60):.2f} Minutes"
             self.post_status(msg, replace=True)
 #            logging.info(msg)
             last_update_time = current_time
 
     logging.debug(f"total_dst_seconds={self.total_dst_seconds}")
     msg = f"{self.total_files} files analyzed, total duration: "
-    if (self.total_dst_seconds > 3600):  # > 1 Hour?
-      msg += f"{self.total_dst_seconds / (3600):.2f} Hours"
+    if (self.total_src_seconds > 3600):  # > 1 Hour?
+      msg += f"{self.total_src_seconds / (3600):.2f} Hours"
     else:
-      msg += f"{self.total_dst_seconds / (60):.2f} Minutes"
+      msg += f"{self.total_src_seconds / (60):.2f} Minutes"
 
     self.post_status(msg, replace=True)
     logging.info(msg)

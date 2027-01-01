@@ -110,3 +110,30 @@ def test_closing_during_scan_stops_it_and_starts_no_worker(make_app, monkeypatch
   assert app.threads == [] and launched == [], launched
   assert not any(t.name.startswith("Worker-") and t.is_alive() for t in threading.enumerate())
   assert list(env.dst.iterdir()) == []
+
+
+def test_total_duration_is_of_the_original_files(make_app, monkeypatch):
+  """The scan summary shows the length of the source files, not of the outputs (divided by the tempo)."""
+  monkeypatch.setattr(tempo, "UPDATE_STATUS_TIMEOUT", 0)  # Also post the line shown during the scan, per file
+  env = make_app({"tempo": 2.0})
+  env.audio("a_file.mp3", duration=5400)
+  env.audio("b_file.mp3", duration=1800)
+  app = env.app
+  messages = []
+  original = app.post_status
+
+  def spy(message, *args, **kwargs):
+    messages.append(message)
+    original(message, *args, **kwargs)
+
+  monkeypatch.setattr(app, "post_status", spy)
+  env.run()
+
+  assert [m for m in messages if "files analyzed" in m] == [
+    "1 files analyzed, total duration: 1.50 Hours",
+    "2 files analyzed, total duration: 2.00 Hours",
+    "2 files analyzed, total duration: 2.00 Hours",  # Final summary
+  ]
+  # The total progress still counts output seconds
+  assert app.total_dst_seconds == 3600
+  assert app.total_progress.filename_var.get() == "100%  2/2"
